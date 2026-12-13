@@ -1,0 +1,1267 @@
+---
+# =============================================================================
+# OpenCloud (RMP) Setup - Single-File Universal RPM Linux Provisioner
+# Works across Bare Metal, VMs (KVM/Cloud/VMware/Hyper-V), and WSL2
+# Supported Distros: RHEL, Rocky, AlmaLinux, CentOS Stream, Fedora, Oracle, Amazon
+#
+# Local usage:
+#   ansible-playbook -i localhost, -c local opencloud-rmp-setup.yaml -K
+# Remote usage:
+#   ansible-playbook -i hosts.yaml opencloud-rmp-setup.yaml -K
+# Filter by domain:
+#   ansible-playbook -i localhost, -c local opencloud-rmp-setup.yaml -K --tags kube
+# =============================================================================
+- name: OpenCloud (RMP) Setup
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # === General / Depersonalized Identity ===
+    # Leave target_user empty ("") to auto-detect invoking non-root user (or fallback to "opencloud")
+    target_user: ""
+    target_shell: "/bin/bash"
+    target_hostname: "opencloud-node"
+    target_timezone: "UTC"          # e.g. Asia/Calcutta, America/New_York
+    target_locale: "C.UTF-8"        # e.g. en_US.UTF-8, C.UTF-8
+    custom_rhel_prompt: true
+
+    # === Version Strategy (latest at execution time) ===
+    dnf_package_state: "latest"
+    pip_package_state: "latest"
+
+    # === SELinux & Firewall ===
+    manage_selinux: true
+    selinux_state: "enforcing"
+    selinux_policy: "targeted"
+    enable_firewall: true
+
+    # === Code ===
+    code_packages:
+      - curl
+      - git
+      - jq
+      - nano
+      - ncurses
+      - tar
+      - unzip
+      - zip
+      - ansible-core
+      - python3-pip
+      - python3-cryptography
+      - python3-jmespath
+      - python3-pyyaml
+      - sshpass
+      - firewalld
+      - openssh-server
+    enable_docker: true
+    docker_engine_packages:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+
+    # === KVM ===
+    enable_kvm: true
+    enable_cockpit: true
+    cockpit_disallowed_users:
+      - root
+    kvm_packages:
+      - qemu-kvm
+      - libvirt
+      - virt-install
+      - virt-viewer
+    cockpit_packages:
+      - cockpit
+      - cockpit-machines
+
+    # === Kube ===
+    enable_kube: true
+    k3s_version: "latest"
+    k3s_channel: "latest"
+    k3s_always_upgrade: true
+    k3s_extra_args: "--write-kubeconfig-mode 644"
+    k3s_pod_cidr: "10.42.0.0/16"
+    k3s_service_cidr: "10.43.0.0/16"
+    headlamp_image: "ghcr.io/headlamp-k8s/headlamp:latest"
+    headlamp_otlp_endpoint: "otel-collector:4317"
+    kube_firewall_ports:
+      - "80/tcp"
+      - "443/tcp"
+      - "6443/tcp"
+      - "8472/udp"
+      - "10250/tcp"
+      - "30000-32767/tcp"
+
+    # === Observability ===
+    enable_observability: true
+    prometheus_version: "latest"
+    prometheus_port: 9091
+    prometheus_retention: "15d"
+    grafana_image: "grafana/grafana-oss:latest"
+    grafana_storage_size: "5Gi"
+    grafana_storage_class: "local-path"
+    grafana_nodeport: 30534
+    grafana_admin_user: "admin"
+    grafana_admin_password: "changeme"
+    observability_firewall_ports:
+      - "3000/tcp"
+      - "9091/tcp"
+
+    # === Plugins ===
+    enable_plugins: true
+    docker_plugin_packages:
+      - docker-buildx-plugin
+      - docker-compose-plugin
+      - docker-ce-rootless-extras
+    keda_version: "latest"
+    keda_operator_metrics_nodeport: 30966
+    keda_operator_grpc_nodeport: 31575
+    keda_apiserver_metrics_nodeport: 30967
+    keda_apiserver_https_nodeport: 31650
+    pip_user_packages:
+      - docker
+      - kubernetes
+      - pydantic
+      - aiohttp
+      - PyYAML
+      - requests-oauthlib
+      - websocket-client
+
+  handlers:
+    - name: Reload systemd and restart prometheus
+      ansible.builtin.systemd:
+        name: prometheus
+        daemon_reload: true
+        state: restarted
+
+  pre_tasks:
+    - name: Verify target OS is RPM-based (RedHat family)
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family == "RedHat"
+        fail_msg: "OpenCloud (RMP) Setup supports RPM-based Linux distributions only (got {{ ansible_os_family }})."
+
+    - name: Ensure python3-libdnf5 is present on Fedora DNF5 systems
+      tags: [always]
+      when:
+        - ansible_distribution == "Fedora"
+        - ansible_pkg_mgr | default('') == "dnf5"
+      block:
+        - name: Check python3-libdnf5 package status
+          ansible.builtin.command: rpm -q python3-libdnf5
+          register: libdnf5_check
+          check_mode: false
+          changed_when: false
+          failed_when: false
+
+        - name: Install python3-libdnf5 via dnf5
+          ansible.builtin.command: dnf5 install -y python3-libdnf5
+          when: libdnf5_check.rc != 0
+
+    - name: Resolve target user and platform facts everywhere
+      tags: [always]
+      block:
+        - name: Check WSLInterop
+          ansible.builtin.stat:
+            path: /proc/sys/fs/binfmt_misc/WSLInterop
+          register: wsl_interop
+
+        - name: Check /dev/kvm
+          ansible.builtin.stat:
+            path: /dev/kvm
+          register: kvm_device
+
+        - name: Set universal user and platform facts
+          ansible.builtin.set_fact:
+            resolved_target_user: >-
+              {{
+                target_user
+                if (target_user | default('') | length > 0)
+                else (
+                  (ansible_env.SUDO_USER | default('', true))
+                  if ((ansible_env.SUDO_USER | default('', true)) not in ['', 'root'])
+                  else (
+                    (ansible_user | default('', true))
+                    if ((ansible_user | default('', true)) not in ['', 'root'])
+                    else 'opencloud'
+                  )
+                )
+              }}
+            is_wsl: "{{ wsl_interop.stat.exists or ('microsoft' in (ansible_kernel | lower)) }}"
+            has_kvm: "{{ kvm_device.stat.exists | default(false) }}"
+            is_systemd: "{{ ansible_service_mgr == 'systemd' }}"
+            is_vm: "{{ (not (wsl_interop.stat.exists or ('microsoft' in (ansible_kernel | lower)))) and (ansible_virtualization_role | default('') == 'guest') }}"
+            is_baremetal: "{{ (not (wsl_interop.stat.exists or ('microsoft' in (ansible_kernel | lower)))) and (ansible_virtualization_role | default('') != 'guest') }}"
+
+  tasks:
+    # =========================================================================
+    # 1. CODE: Base OS, Sysctl/Modules, User, SSH & Docker Engine
+    # =========================================================================
+    - name: "[Code] Base OS, User, Sysctl and Docker Engine"
+      tags: [code]
+      block:
+        - name: Configure /etc/wsl.conf on WSL2
+          ansible.builtin.copy:
+            dest: /etc/wsl.conf
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [boot]
+              systemd=true
+
+              [user]
+              default={{ resolved_target_user }}
+
+              [network]
+              hostname={{ target_hostname }}
+          when: is_wsl | bool
+
+        - name: Set hostname on Bare Metal / VM
+          ansible.builtin.hostname:
+            name: "{{ target_hostname }}"
+          when:
+            - not (is_wsl | bool)
+            - is_systemd | bool
+
+        - name: Ensure /etc/hosts contains hostname entry on Bare Metal / VM
+          ansible.builtin.lineinfile:
+            path: /etc/hosts
+            regexp: '^127\.0\.1\.1\s+'
+            line: "127.0.1.1\t{{ target_hostname }}.localdomain\t{{ target_hostname }}"
+            state: present
+          when: not (is_wsl | bool)
+
+        - name: Set timezone
+          ansible.builtin.file:
+            src: "/usr/share/zoneinfo/{{ target_timezone }}"
+            dest: /etc/localtime
+            state: link
+            force: true
+
+        - name: Write /etc/locale.conf
+          ansible.builtin.copy:
+            dest: /etc/locale.conf
+            content: "LANG={{ target_locale }}\n"
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Configure SELinux policy on Bare Metal / VM
+          ansible.builtin.lineinfile:
+            path: /etc/selinux/config
+            regexp: "{{ item.regexp }}"
+            line: "{{ item.line }}"
+          loop:
+            - { regexp: '^SELINUX=', line: "SELINUX={{ selinux_state }}" }
+            - { regexp: '^SELINUXTYPE=', line: "SELINUXTYPE={{ selinux_policy }}" }
+          when:
+            - not (is_wsl | bool)
+            - manage_selinux | bool
+            - ansible_selinux is defined
+            - ansible_selinux.status | default('disabled') != 'disabled'
+
+        - name: Persist container and Kubernetes kernel modules
+          ansible.builtin.copy:
+            dest: /etc/modules-load.d/opencloud-k8s.conf
+            content: |
+              overlay
+              br_netfilter
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Load overlay and br_netfilter kernel modules
+          ansible.builtin.command: "modprobe {{ item }}"
+          loop:
+            - overlay
+            - br_netfilter
+          changed_when: false
+          failed_when: false
+
+        - name: Configure sysctl networking for containers and K3s
+          ansible.builtin.copy:
+            dest: /etc/sysctl.d/99-opencloud.conf
+            content: |
+              net.ipv4.ip_forward = 1
+              net.bridge.bridge-nf-call-iptables = 1
+              net.bridge.bridge-nf-call-ip6tables = 1
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Apply sysctl settings
+          ansible.builtin.command: sysctl --system
+          changed_when: false
+          failed_when: false
+
+        - name: Install latest base developer and system packages
+          ansible.builtin.dnf:
+            name: "{{ (code_packages | reject('equalto', 'firewalld') | list) if ansible_distribution == 'Amazon' else code_packages }}"
+            state: "{{ dnf_package_state }}"
+            update_cache: true
+
+        - name: Ensure target user exists with wheel group
+          ansible.builtin.user:
+            name: "{{ resolved_target_user }}"
+            shell: "{{ target_shell }}"
+            groups: wheel
+            append: true
+            create_home: true
+            state: present
+
+        - name: Lookup target user home directory
+          ansible.builtin.getent:
+            database: passwd
+            key: "{{ resolved_target_user }}"
+
+        - name: Set user home fact
+          ansible.builtin.set_fact:
+            target_user_home: "{{ ansible_facts.getent_passwd[resolved_target_user][4] }}"
+
+        - name: Deploy portable .bashrc
+          ansible.builtin.copy:
+            dest: "{{ target_user_home }}/.bashrc"
+            owner: "{{ resolved_target_user }}"
+            group: "{{ resolved_target_user }}"
+            mode: "0644"
+            content: |
+              # .bashrc
+              if [ -f /etc/bashrc ]; then
+                  . /etc/bashrc
+              fi
+              if ! [[ "$PATH" =~ "$HOME/.local/bin:$HOME/bin:" ]]; then
+                  PATH="$HOME/.local/bin:$HOME/bin:$PATH"
+              fi
+              export PATH
+              if [ -d ~/.bashrc.d ]; then
+                  for rc in ~/.bashrc.d/*; do
+                      if [ -f "$rc" ]; then
+                          . "$rc"
+                      fi
+                  done
+              fi
+              unset rc
+              if grep -qi microsoft /proc/version 2>/dev/null && [[ "$PWD" == /mnt/c/* ]]; then
+                  cd ~
+              fi
+              {% if custom_rhel_prompt | bool %}
+              PS1='\[\e[1;31m\]\u@\h \[\e[0m\]\W \[\e[0;97m\]'
+              {% endif %}
+              export KUBECONFIG=~/.kube/config
+
+        - name: Ensure user directories exist
+          ansible.builtin.file:
+            path: "{{ target_user_home }}/{{ item }}"
+            state: directory
+            owner: "{{ resolved_target_user }}"
+            group: "{{ resolved_target_user }}"
+            mode: "{{ '0700' if item == '.ssh' else '0755' }}"
+          loop:
+            - .local/bin
+            - .kube
+            - .ssh
+
+        - name: Enable sshd
+          ansible.builtin.systemd:
+            name: sshd
+            enabled: true
+            state: started
+          when: is_systemd | bool
+
+        - name: Enable maintenance timers on Bare Metal / VM
+          ansible.builtin.systemd:
+            name: "{{ item }}"
+            enabled: true
+            state: started
+          loop:
+            - dnf-makecache.timer
+            - fstrim.timer
+          when:
+            - not (is_wsl | bool)
+            - is_systemd | bool
+          failed_when: false
+
+        - name: Configure Docker engine
+          when: enable_docker | bool
+          block:
+            - name: Install native Docker on Amazon Linux
+              ansible.builtin.dnf:
+                name: docker
+                state: "{{ dnf_package_state }}"
+              when: ansible_distribution == "Amazon"
+
+            - name: Configure Docker CE repo and engine (RHEL/Rocky/Alma/CentOS/Oracle/Fedora)
+              when: ansible_distribution != "Amazon"
+              block:
+                - name: Set Docker repo OS
+                  ansible.builtin.set_fact:
+                    docker_repo_os: "{{ 'fedora' if ansible_distribution == 'Fedora' else 'centos' }}"
+
+                - name: Add Docker CE Stable repository
+                  ansible.builtin.yum_repository:
+                    name: docker-ce-stable
+                    file: docker-ce
+                    description: "Docker CE Stable - $basearch"
+                    baseurl: "https://download.docker.com/linux/{{ docker_repo_os }}/$releasever/$basearch/stable"
+                    enabled: true
+                    gpgcheck: true
+                    skip_if_unavailable: true
+                    gpgkey: "https://download.docker.com/linux/{{ docker_repo_os }}/gpg"
+
+                - name: Install latest Docker CE engine packages
+                  ansible.builtin.dnf:
+                    name: "{{ docker_engine_packages }}"
+                    state: "{{ dnf_package_state }}"
+
+            - name: Ensure /etc/docker exists
+              ansible.builtin.file:
+                path: /etc/docker
+                state: directory
+                owner: root
+                group: root
+                mode: "0755"
+
+            - name: Add target user to docker group
+              ansible.builtin.user:
+                name: "{{ resolved_target_user }}"
+                groups: docker
+                append: true
+
+            - name: Enable and start docker.service
+              ansible.builtin.systemd:
+                name: docker.service
+                enabled: true
+                state: started
+              when: is_systemd | bool
+
+        - name: Enable firewalld and allow SSH
+          when:
+            - enable_firewall | bool
+            - is_systemd | bool
+          block:
+            - name: Start firewalld
+              ansible.builtin.systemd:
+                name: firewalld
+                enabled: true
+                state: started
+              failed_when: false
+
+            - name: Check firewalld status
+              ansible.builtin.command: firewall-cmd --state
+              register: fw_state
+              check_mode: false
+              changed_when: false
+              failed_when: false
+
+            - name: Allow SSH service in firewalld
+              ansible.builtin.command: firewall-cmd --permanent --add-service=ssh
+              when: fw_state.rc == 0
+              register: fw_ssh
+              changed_when: "'ALREADY_ENABLED' not in fw_ssh.stderr"
+
+            - name: Reload firewalld
+              ansible.builtin.command: firewall-cmd --reload
+              when: fw_state.rc == 0
+              changed_when: false
+
+    # =========================================================================
+    # 2. KVM: QEMU/KVM, Libvirt & Cockpit
+    # =========================================================================
+    - name: "[KVM] Virtualization and Cockpit"
+      tags: [kvm]
+      when:
+        - enable_kvm | bool or enable_cockpit | bool
+        - ansible_distribution != "Amazon"
+      block:
+        - name: Install latest virtualization packages
+          ansible.builtin.dnf:
+            name: "{{ kvm_packages }}"
+            state: "{{ dnf_package_state }}"
+          when: enable_kvm | bool
+
+        - name: Install latest Cockpit packages
+          ansible.builtin.dnf:
+            name: "{{ cockpit_packages }}"
+            state: "{{ dnf_package_state }}"
+          when: enable_cockpit | bool
+
+        - name: Add target user to libvirt and kvm groups
+          ansible.builtin.user:
+            name: "{{ resolved_target_user }}"
+            groups:
+              - libvirt
+              - kvm
+            append: true
+          when: enable_kvm | bool
+
+        - name: Enable modular libvirt sockets and virtqemud (with EL8 libvirtd fallback)
+          ansible.builtin.systemd:
+            name: "{{ item }}"
+            enabled: true
+            state: started
+          loop:
+            - libvirtd.service
+            - virtqemud.service
+            - virtqemud.socket
+            - virtnetworkd.socket
+            - virtstoraged.socket
+            - virtsecretd.socket
+            - virtnodedevd.socket
+            - virtnwfilterd.socket
+            - virtinterfaced.socket
+            - virtproxyd.socket
+            - virtlogd.socket
+            - virtlockd.socket
+          when:
+            - enable_kvm | bool
+            - is_systemd | bool
+          failed_when: false
+
+        - name: Configure Cockpit disallowed-users and socket
+          when: enable_cockpit | bool
+          block:
+            - name: Write /etc/cockpit/disallowed-users
+              ansible.builtin.copy:
+                dest: /etc/cockpit/disallowed-users
+                content: |
+                  # List of users which are not allowed to login to Cockpit
+                  {% for u in cockpit_disallowed_users %}
+                  {{ u }}
+                  {% endfor %}
+                owner: root
+                group: root
+                mode: "0644"
+
+            - name: Enable cockpit.socket
+              ansible.builtin.systemd:
+                name: cockpit.socket
+                enabled: true
+                state: started
+              when: is_systemd | bool
+
+            - name: Open Cockpit in firewalld
+              when:
+                - enable_firewall | bool
+                - is_systemd | bool
+              block:
+                - name: Check firewalld status
+                  ansible.builtin.command: firewall-cmd --state
+                  register: kvm_fw_state
+                  check_mode: false
+                  changed_when: false
+                  failed_when: false
+
+                - name: Allow cockpit in firewalld
+                  ansible.builtin.command: firewall-cmd --permanent --add-service=cockpit
+                  when: kvm_fw_state.rc == 0
+                  register: fw_cockpit
+                  changed_when: "'ALREADY_ENABLED' not in fw_cockpit.stderr"
+
+                - name: Reload firewalld
+                  ansible.builtin.command: firewall-cmd --reload
+                  when: kvm_fw_state.rc == 0
+                  changed_when: false
+
+    # =========================================================================
+    # 3. KUBE: K3s Server, Kubeconfig & Headlamp
+    # =========================================================================
+    - name: "[Kube] K3s Kubernetes and Headlamp"
+      tags: [kube]
+      when: enable_kube | bool
+      block:
+        - name: Determine Rancher K3s repo URL
+          ansible.builtin.set_fact:
+            k3s_repo_baseurl: >-
+              {{
+                'https://rpm.rancher.io/k3s/stable/common/centos/' ~ (((ansible_distribution == 'Fedora') or ((ansible_distribution_major_version | int) >= 9)) | ternary('9', ansible_distribution_major_version)) ~ '/noarch'
+              }}
+
+        - name: Add Rancher K3s Common repository
+          ansible.builtin.yum_repository:
+            name: rancher-k3s-common-stable
+            file: rancher-k3s-common
+            description: "Rancher K3s Common (stable)"
+            baseurl: "{{ k3s_repo_baseurl }}"
+            enabled: true
+            gpgcheck: true
+            repo_gpgcheck: false
+            skip_if_unavailable: true
+            gpgkey: "https://rpm.rancher.io/public.key"
+          when: ansible_distribution != "Amazon"
+
+        - name: Install latest k3s-selinux when SELinux is active
+          ansible.builtin.dnf:
+            name: k3s-selinux
+            state: "{{ dnf_package_state }}"
+          when:
+            - ansible_distribution != "Amazon"
+            - ansible_selinux is defined
+            - ansible_selinux.status | default('disabled') != 'disabled'
+          failed_when: false
+
+        - name: Open K3s ports and trust Pod/Service CIDRs in firewalld
+          when:
+            - enable_firewall | bool
+            - is_systemd | bool
+          block:
+            - name: Check firewalld status
+              ansible.builtin.command: firewall-cmd --state
+              register: kube_fw_state
+              check_mode: false
+              changed_when: false
+              failed_when: false
+
+            - name: Trust K3s Pod and Service CIDRs in firewalld
+              ansible.builtin.command: "firewall-cmd --permanent --zone=trusted --add-source={{ item }}"
+              loop:
+                - "{{ k3s_pod_cidr }}"
+                - "{{ k3s_service_cidr }}"
+              when: kube_fw_state.rc == 0
+              register: fw_kube_cidrs
+              changed_when: "'ALREADY_ENABLED' not in fw_kube_cidrs.stderr"
+
+            - name: Allow Kubernetes ports in firewalld
+              ansible.builtin.command: "firewall-cmd --permanent --add-port={{ item }}"
+              loop: "{{ kube_firewall_ports }}"
+              when: kube_fw_state.rc == 0
+              register: fw_kube_ports
+              changed_when: "'ALREADY_ENABLED' not in fw_kube_ports.stderr"
+
+            - name: Reload firewalld
+              ansible.builtin.command: firewall-cmd --reload
+              when: kube_fw_state.rc == 0
+              changed_when: false
+
+        - name: Check if k3s binary exists
+          ansible.builtin.stat:
+            path: /usr/local/bin/k3s
+          register: k3s_bin
+
+        - name: Check installed K3s version
+          ansible.builtin.command: /usr/local/bin/k3s --version
+          register: k3s_ver_check
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          when: k3s_bin.stat.exists
+
+        - name: Resolve latest K3s release tag via channel redirect
+          ansible.builtin.uri:
+            url: "https://update.k3s.io/v1-release/channels/{{ k3s_channel }}"
+            method: GET
+            follow_redirects: none
+            status_code: [301, 302]
+          register: k3s_channel_redirect
+          check_mode: false
+          when: k3s_version == "latest"
+
+        - name: Compute target K3s version and install flag
+          ansible.builtin.set_fact:
+            resolved_k3s_version: >-
+              {{
+                (((k3s_channel_redirect.location | urlsplit('path')) | basename) | replace('%2B', '+') | replace('%2b', '+'))
+                if k3s_version == 'latest'
+                else k3s_version
+              }}
+
+        - name: Determine if K3s needs install or upgrade
+          ansible.builtin.set_fact:
+            k3s_needs_install: "{{ (not k3s_bin.stat.exists) or ((k3s_always_upgrade | bool) and (resolved_k3s_version not in (k3s_ver_check.stdout | default('')))) }}"
+
+        - name: Download K3s installer script
+          ansible.builtin.get_url:
+            url: https://get.k3s.io
+            dest: /tmp/install-k3s.sh
+            mode: "0755"
+            force: true
+          when: k3s_needs_install | bool
+
+        - name: Install or upgrade K3s server ({{ resolved_k3s_version }})
+          ansible.builtin.command: /tmp/install-k3s.sh
+          environment:
+            INSTALL_K3S_VERSION: "{{ resolved_k3s_version }}"
+            INSTALL_K3S_EXEC: "server {{ k3s_extra_args }}"
+          when: k3s_needs_install | bool
+
+        - name: Remove temporary K3s installer script
+          ansible.builtin.file:
+            path: /tmp/install-k3s.sh
+            state: absent
+
+        - name: Ensure k3s.service is enabled and started
+          ansible.builtin.systemd:
+            name: k3s.service
+            enabled: true
+            state: started
+            daemon_reload: true
+
+        - name: Wait for K3s kubeconfig and Ready node
+          ansible.builtin.wait_for:
+            path: /etc/rancher/k3s/k3s.yaml
+            timeout: 120
+          when: not ansible_check_mode or k3s_bin.stat.exists
+
+        - name: Wait for K3s API server to become Ready
+          ansible.builtin.command: /usr/local/bin/kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml get nodes
+          register: k3s_nodes
+          until: k3s_nodes.rc == 0 and ('Ready' in k3s_nodes.stdout)
+          retries: 24
+          delay: 5
+          changed_when: false
+          when: not ansible_check_mode
+
+        - name: Ensure target user home fact is available
+          ansible.builtin.getent:
+            database: passwd
+            key: "{{ resolved_target_user }}"
+          when: target_user_home is not defined
+
+        - name: Ensure ~/.kube directory exists
+          ansible.builtin.file:
+            path: "{{ target_user_home | default(ansible_facts.getent_passwd[resolved_target_user][4]) }}/.kube"
+            state: directory
+            owner: "{{ resolved_target_user }}"
+            group: "{{ resolved_target_user }}"
+            mode: "0755"
+
+        - name: Copy kubeconfig to target user ~/.kube/config
+          ansible.builtin.copy:
+            src: /etc/rancher/k3s/k3s.yaml
+            dest: "{{ target_user_home | default(ansible_facts.getent_passwd[resolved_target_user][4]) }}/.kube/config"
+            remote_src: true
+            owner: "{{ resolved_target_user }}"
+            group: "{{ resolved_target_user }}"
+            mode: "0600"
+          when: not ansible_check_mode or k3s_bin.stat.exists
+
+        - name: Write temporary Headlamp manifest
+          ansible.builtin.copy:
+            dest: /tmp/headlamp.yaml
+            mode: "0600"
+            content: |
+              apiVersion: v1
+              kind: ServiceAccount
+              metadata:
+                name: headlamp-admin
+                namespace: kube-system
+              ---
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: ClusterRoleBinding
+              metadata:
+                name: headlamp-admin
+              roleRef:
+                apiGroup: rbac.authorization.k8s.io
+                kind: ClusterRole
+                name: cluster-admin
+              subjects:
+                - kind: ServiceAccount
+                  name: headlamp-admin
+                  namespace: kube-system
+              ---
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: headlamp
+                namespace: kube-system
+              spec:
+                replicas: 1
+                selector:
+                  matchLabels:
+                    k8s-app: headlamp
+                template:
+                  metadata:
+                    labels:
+                      k8s-app: headlamp
+                  spec:
+                    serviceAccountName: headlamp-admin
+                    nodeSelector:
+                      kubernetes.io/os: linux
+                    containers:
+                      - name: headlamp
+                        image: {{ headlamp_image }}
+                        imagePullPolicy: Always
+                        args:
+                          - -in-cluster
+                          - -plugins-dir=/headlamp/plugins
+                        env:
+                          - name: HEADLAMP_CONFIG_TRACING_ENABLED
+                            value: "true"
+                          - name: HEADLAMP_CONFIG_METRICS_ENABLED
+                            value: "true"
+                          - name: HEADLAMP_CONFIG_OTLP_ENDPOINT
+                            value: "{{ headlamp_otlp_endpoint }}"
+                          - name: HEADLAMP_CONFIG_SERVICE_NAME
+                            value: headlamp
+                          - name: HEADLAMP_CONFIG_SERVICE_VERSION
+                            value: latest
+                        ports:
+                          - containerPort: 4466
+                            name: http
+                          - containerPort: 9090
+                            name: metrics
+                        livenessProbe:
+                          httpGet:
+                            path: /
+                            port: 4466
+                            scheme: HTTP
+                          initialDelaySeconds: 30
+                          timeoutSeconds: 30
+                        readinessProbe:
+                          httpGet:
+                            path: /
+                            port: 4466
+                            scheme: HTTP
+                          initialDelaySeconds: 30
+                          timeoutSeconds: 30
+              ---
+              apiVersion: v1
+              kind: Service
+              metadata:
+                name: headlamp
+                namespace: kube-system
+              spec:
+                type: ClusterIP
+                selector:
+                  k8s-app: headlamp
+                ports:
+                  - port: 80
+                    targetPort: 4466
+                    protocol: TCP
+              ---
+              apiVersion: networking.k8s.io/v1
+              kind: Ingress
+              metadata:
+                name: headlamp
+                namespace: kube-system
+              spec:
+                ingressClassName: traefik
+                rules:
+                  - http:
+                      paths:
+                        - path: /
+                          pathType: Prefix
+                          backend:
+                            service:
+                              name: headlamp
+                              port:
+                                number: 80
+
+        - name: Apply Headlamp manifest
+          ansible.builtin.command: /usr/local/bin/kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml apply -f /tmp/headlamp.yaml
+          register: headlamp_apply
+          changed_when: "'configured' in headlamp_apply.stdout or 'created' in headlamp_apply.stdout"
+
+        - name: Remove temporary Headlamp manifest
+          ansible.builtin.file:
+            path: /tmp/headlamp.yaml
+            state: absent
+
+    # =========================================================================
+    # 4. OBSERVABILITY: Prometheus & Grafana
+    # =========================================================================
+    - name: "[Observability] Prometheus and Grafana"
+      tags: [observability]
+      when: enable_observability | bool
+      block:
+        - name: Map CPU architecture for Prometheus
+          ansible.builtin.set_fact:
+            prom_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_architecture] | default('amd64') }}"
+
+        - name: Resolve latest Prometheus release tag via GitHub redirect
+          ansible.builtin.uri:
+            url: https://github.com/prometheus/prometheus/releases/latest
+            method: GET
+            follow_redirects: none
+            status_code: [301, 302]
+          register: prom_latest_redirect
+          check_mode: false
+          when: prometheus_version == "latest"
+
+        - name: Resolve target Prometheus version
+          ansible.builtin.set_fact:
+            resolved_prometheus_version: >-
+              {{
+                (((prom_latest_redirect.location | urlsplit('path')) | basename) | regex_replace('^v', ''))
+                if prometheus_version == 'latest'
+                else (prometheus_version | regex_replace('^v', ''))
+              }}
+
+        - name: Ensure prometheus group and system user exist
+          ansible.builtin.group:
+            name: prometheus
+            system: true
+            state: present
+
+        - name: Ensure prometheus system user exists
+          ansible.builtin.user:
+            name: prometheus
+            group: prometheus
+            shell: /sbin/nologin
+            system: true
+            create_home: false
+            state: present
+
+        - name: Ensure Prometheus directories exist
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            owner: prometheus
+            group: prometheus
+            mode: "0755"
+          loop:
+            - /etc/prometheus
+            - /var/lib/prometheus
+
+        - name: Check installed Prometheus version
+          ansible.builtin.command: /usr/local/bin/prometheus --version
+          register: prom_ver_check
+          check_mode: false
+          changed_when: false
+          failed_when: false
+
+        - name: Download and install Prometheus {{ resolved_prometheus_version }}
+          when: prom_ver_check.rc != 0 or (resolved_prometheus_version not in (prom_ver_check.stdout | default('')))
+          block:
+            - name: Download Prometheus archive
+              ansible.builtin.get_url:
+                url: "https://github.com/prometheus/prometheus/releases/download/v{{ resolved_prometheus_version }}/prometheus-{{ resolved_prometheus_version }}.linux-{{ prom_arch }}.tar.gz"
+                dest: "/tmp/prometheus-{{ resolved_prometheus_version }}.tar.gz"
+                mode: "0644"
+
+            - name: Extract Prometheus archive
+              ansible.builtin.unarchive:
+                src: "/tmp/prometheus-{{ resolved_prometheus_version }}.tar.gz"
+                dest: /tmp
+                remote_src: true
+              when: not ansible_check_mode
+
+            - name: Install prometheus and promtool binaries
+              ansible.builtin.copy:
+                src: "/tmp/prometheus-{{ resolved_prometheus_version }}.linux-{{ prom_arch }}/{{ item }}"
+                dest: "/usr/local/bin/{{ item }}"
+                remote_src: true
+                owner: root
+                group: root
+                mode: "0755"
+              loop:
+                - prometheus
+                - promtool
+              when: not ansible_check_mode
+              notify: Reload systemd and restart prometheus
+
+            - name: Restore SELinux contexts on Prometheus paths
+              ansible.builtin.command: restorecon -Rv /usr/local/bin/prometheus /usr/local/bin/promtool /etc/prometheus /var/lib/prometheus
+              when:
+                - not ansible_check_mode
+                - ansible_selinux.status | default('disabled') != 'disabled'
+              changed_when: false
+              failed_when: false
+
+            - name: Clean up temporary Prometheus files
+              ansible.builtin.file:
+                path: "{{ item }}"
+                state: absent
+              loop:
+                - "/tmp/prometheus-{{ resolved_prometheus_version }}.tar.gz"
+                - "/tmp/prometheus-{{ resolved_prometheus_version }}.linux-{{ prom_arch }}"
+              when: not ansible_check_mode
+
+        - name: Deploy /etc/prometheus/prometheus.yml
+          ansible.builtin.copy:
+            dest: /etc/prometheus/prometheus.yml
+            owner: prometheus
+            group: prometheus
+            mode: "0644"
+            content: |
+              global:
+                scrape_interval: 15s
+                evaluation_interval: 15s
+
+              scrape_configs:
+                - job_name: "prometheus"
+                  static_configs:
+                    - targets: ["localhost:{{ prometheus_port }}"]
+
+                - job_name: "keda-operator"
+                  static_configs:
+                    - targets: ["127.0.0.1:{{ keda_operator_metrics_nodeport }}"]
+
+                - job_name: "keda-metrics-apiserver"
+                  static_configs:
+                    - targets: ["127.0.0.1:{{ keda_apiserver_metrics_nodeport }}"]
+          notify: Reload systemd and restart prometheus
+
+        - name: Deploy /etc/systemd/system/prometheus.service
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/prometheus.service
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=Prometheus Monitoring Daemon
+              Wants=network-online.target
+              After=network-online.target
+
+              [Service]
+              User=prometheus
+              Group=prometheus
+              Type=simple
+              ExecStart=/usr/local/bin/prometheus \
+                --config.file=/etc/prometheus/prometheus.yml \
+                --storage.tsdb.path=/var/lib/prometheus \
+                --storage.tsdb.retention.time={{ prometheus_retention }} \
+                --web.listen-address=0.0.0.0:{{ prometheus_port }}
+              Restart=always
+              RestartSec=5
+
+              [Install]
+              WantedBy=multi-user.target
+          notify: Reload systemd and restart prometheus
+
+        - name: Enable and start prometheus.service
+          ansible.builtin.systemd:
+            name: prometheus.service
+            enabled: true
+            state: started
+            daemon_reload: true
+
+        - name: Deploy Grafana to K3s
+          when: enable_kube | bool
+          block:
+            - name: Write temporary Grafana manifest
+              ansible.builtin.copy:
+                dest: /tmp/grafana.yaml
+                mode: "0600"
+                content: |
+                  apiVersion: v1
+                  kind: Namespace
+                  metadata:
+                    name: monitoring
+                  ---
+                  apiVersion: v1
+                  kind: PersistentVolumeClaim
+                  metadata:
+                    name: grafana-pvc
+                    namespace: monitoring
+                  spec:
+                    accessModes:
+                      - ReadWriteOnce
+                    storageClassName: {{ grafana_storage_class }}
+                    resources:
+                      requests:
+                        storage: {{ grafana_storage_size }}
+                  ---
+                  apiVersion: v1
+                  kind: ConfigMap
+                  metadata:
+                    name: grafana-datasources
+                    namespace: monitoring
+                  data:
+                    prometheus.yaml: |
+                      apiVersion: 1
+                      datasources:
+                        - name: Prometheus
+                          type: prometheus
+                          access: proxy
+                          url: http://{{ ansible_default_ipv4.address | default('127.0.0.1') }}:{{ prometheus_port }}
+                          isDefault: true
+                          editable: true
+                  ---
+                  apiVersion: apps/v1
+                  kind: Deployment
+                  metadata:
+                    name: grafana
+                    namespace: monitoring
+                  spec:
+                    replicas: 1
+                    selector:
+                      matchLabels:
+                        app: grafana
+                    template:
+                      metadata:
+                        labels:
+                          app: grafana
+                      spec:
+                        securityContext:
+                          fsGroup: 472
+                          runAsUser: 472
+                        containers:
+                          - name: grafana
+                            image: {{ grafana_image }}
+                            imagePullPolicy: Always
+                            ports:
+                              - containerPort: 3000
+                            env:
+                              - name: GF_SECURITY_ADMIN_USER
+                                value: "{{ grafana_admin_user }}"
+                              - name: GF_SECURITY_ADMIN_PASSWORD
+                                value: "{{ grafana_admin_password }}"
+                              - name: GF_SERVER_ROOT_URL
+                                value: "%(protocol)s://%(domain)s/grafana/"
+                              - name: GF_SERVER_SERVE_FROM_SUB_PATH
+                                value: "true"
+                            resources:
+                              requests:
+                                cpu: 250m
+                                memory: 256Mi
+                              limits:
+                                cpu: 1000m
+                                memory: 1Gi
+                            volumeMounts:
+                              - name: grafana-storage
+                                mountPath: /var/lib/grafana
+                              - name: grafana-datasources
+                                mountPath: /etc/grafana/provisioning/datasources
+                        volumes:
+                          - name: grafana-storage
+                            persistentVolumeClaim:
+                              claimName: grafana-pvc
+                          - name: grafana-datasources
+                            configMap:
+                              name: grafana-datasources
+                  ---
+                  apiVersion: v1
+                  kind: Service
+                  metadata:
+                    name: grafana
+                    namespace: monitoring
+                  spec:
+                    type: LoadBalancer
+                    selector:
+                      app: grafana
+                    ports:
+                      - port: 3000
+                        targetPort: 3000
+                        nodePort: {{ grafana_nodeport }}
+                        protocol: TCP
+
+            - name: Apply Grafana manifest
+              ansible.builtin.command: /usr/local/bin/kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml apply -f /tmp/grafana.yaml
+              register: grafana_apply
+              changed_when: "'configured' in grafana_apply.stdout or 'created' in grafana_apply.stdout"
+
+            - name: Remove temporary Grafana manifest
+              ansible.builtin.file:
+                path: /tmp/grafana.yaml
+                state: absent
+
+        - name: Open Observability ports in firewalld
+          when:
+            - enable_firewall | bool
+            - is_systemd | bool
+          block:
+            - name: Check firewalld status
+              ansible.builtin.command: firewall-cmd --state
+              register: obs_fw_state
+              check_mode: false
+              changed_when: false
+              failed_when: false
+
+            - name: Allow Observability ports in firewalld
+              ansible.builtin.command: "firewall-cmd --permanent --add-port={{ item }}"
+              loop: "{{ observability_firewall_ports }}"
+              when: obs_fw_state.rc == 0
+              register: fw_obs_ports
+              changed_when: "'ALREADY_ENABLED' not in fw_obs_ports.stderr"
+
+            - name: Reload firewalld
+              ansible.builtin.command: firewall-cmd --reload
+              when: obs_fw_state.rc == 0
+              changed_when: false
+
+    # =========================================================================
+    # 5. PLUGINS: Docker CLI Plugins, KEDA & Python SDKs
+    # =========================================================================
+    - name: "[Plugins] Docker plugins, KEDA and Python SDKs"
+      tags: [plugins]
+      when: enable_plugins | bool
+      block:
+        - name: Install latest Docker CLI plugins
+          ansible.builtin.dnf:
+            name: "{{ docker_plugin_packages }}"
+            state: "{{ dnf_package_state }}"
+          when:
+            - enable_docker | bool
+            - ansible_distribution != "Amazon"
+
+        - name: Ensure Python >= 3.9 on EL8 for modern SDK wheels
+          ansible.builtin.dnf:
+            name:
+              - python39
+              - python39-pip
+            state: "{{ dnf_package_state }}"
+          when:
+            - ansible_distribution != "Fedora"
+            - (ansible_distribution_major_version | int) == 8
+          failed_when: false
+
+        - name: Set pip executable for target Python version
+          ansible.builtin.set_fact:
+            resolved_pip_executable: "{{ 'pip3.9' if (ansible_distribution != 'Fedora' and (ansible_distribution_major_version | int) == 8) else 'pip3' }}"
+
+        - name: Install latest Python SDK packages for target user
+          become_user: "{{ resolved_target_user }}"
+          ansible.builtin.pip:
+            name: "{{ pip_user_packages }}"
+            executable: "{{ resolved_pip_executable }}"
+            extra_args: "--user --break-system-packages"
+            state: "{{ pip_package_state }}"
+          register: pip_install_result
+          failed_when: false
+
+        - name: Fallback pip install without --break-system-packages
+          become_user: "{{ resolved_target_user }}"
+          ansible.builtin.pip:
+            name: "{{ pip_user_packages }}"
+            executable: "{{ resolved_pip_executable }}"
+            extra_args: "--user"
+            state: "{{ pip_package_state }}"
+          when: pip_install_result.rc is defined and pip_install_result.rc != 0
+
+        - name: Deploy KEDA event-driven autoscaler plugin on K3s
+          when: enable_kube | bool
+          block:
+            - name: Resolve latest KEDA release tag via GitHub redirect
+              ansible.builtin.uri:
+                url: https://github.com/kedacore/keda/releases/latest
+                method: GET
+                follow_redirects: none
+                status_code: [301, 302]
+              register: keda_latest_redirect
+              check_mode: false
+              when: keda_version == "latest"
+
+            - name: Resolve target KEDA version
+              ansible.builtin.set_fact:
+                resolved_keda_version: >-
+                  {{
+                    (((keda_latest_redirect.location | urlsplit('path')) | basename) | regex_replace('^v', ''))
+                    if keda_version == 'latest'
+                    else (keda_version | regex_replace('^v', ''))
+                  }}
+
+            - name: Install or upgrade KEDA (server-side apply)
+              ansible.builtin.command: >
+                /usr/local/bin/kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml
+                apply --server-side --force-conflicts
+                -f https://github.com/kedacore/keda/releases/download/v{{ resolved_keda_version }}/keda-{{ resolved_keda_version }}.yaml
+              register: keda_apply
+              changed_when: "'configured' in keda_apply.stdout or 'created' in keda_apply.stdout"
+
+            - name: Expose keda-operator via NodePort
+              ansible.builtin.command: >
+                /usr/local/bin/kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml
+                -n keda patch svc keda-operator
+                --type merge
+                -p '{"spec":{"type":"NodePort","ports":[{"name":"metrics","port":8080,"targetPort":8080,"nodePort":{{ keda_operator_metrics_nodeport }}},{"name":"grpc","port":9666,"targetPort":9666,"nodePort":{{ keda_operator_grpc_nodeport }}}]}}'
+              changed_when: false
+
+            - name: Expose keda-metrics-apiserver via NodePort
+              ansible.builtin.command: >
+                /usr/local/bin/kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml
+                -n keda patch svc keda-metrics-apiserver
+                --type merge
+                -p '{"spec":{"type":"NodePort","ports":[{"name":"metrics","port":8080,"targetPort":8080,"nodePort":{{ keda_apiserver_metrics_nodeport }}},{"name":"https","port":443,"targetPort":6443,"nodePort":{{ keda_apiserver_https_nodeport }}}]}}'
+              changed_when: false
