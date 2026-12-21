@@ -24,7 +24,6 @@
     target_hostname: "opencloud-node"
     target_timezone: "UTC"          # e.g. Asia/Calcutta, America/New_York
     target_locale: "C.UTF-8"        # e.g. en_US.UTF-8, C.UTF-8
-    custom_rhel_prompt: true
 
     # === Version Strategy (latest at execution time) ===
     dnf_package_state: "latest"
@@ -82,9 +81,11 @@
     k3s_version: "latest"
     k3s_channel: "latest"
     k3s_always_upgrade: true
-    k3s_extra_args: "--write-kubeconfig-mode 600 --disable=traefik"
-    k3s_pod_cidr: "10.42.0.0/16"
-    k3s_service_cidr: "10.43.0.0/16"
+    k3s_extra_args: ""
+    k3s_pod_cidr: "10.0.0.0/16"
+    k3s_service_cidr: "10.1.0.0/16"
+    # Leave empty ("") to auto-detect the server's primary IPv4 address from Ansible facts
+    target_node_ip: ""
     headlamp_image: "ghcr.io/headlamp-k8s/headlamp:latest"
     headlamp_tracing_enabled: false
     headlamp_metrics_enabled: false
@@ -136,28 +137,32 @@
         name: sshd
         daemon_reload: true
         state: reloaded
-      when: is_systemd | bool
+      when:
+        - is_systemd | bool
+        - not ansible_check_mode
 
     - name: Reload systemd and restart prometheus
       ansible.builtin.systemd:
         name: prometheus
         daemon_reload: true
         state: restarted
-      when: is_systemd | bool
+      when:
+        - is_systemd | bool
+        - not ansible_check_mode
 
   pre_tasks:
     - name: Verify target OS is RPM-based (RedHat family)
       tags: [always]
       ansible.builtin.assert:
         that:
-          - ansible_os_family == "RedHat"
-        fail_msg: "OpenCloud (RMP) Setup supports RPM-based Linux distributions only (got {{ ansible_os_family }})."
+          - ansible_facts["os_family"] == "RedHat"
+        fail_msg: "OpenCloud (RMP) Setup supports RPM-based Linux distributions only (got {{ ansible_facts['os_family'] }})."
 
     - name: Ensure python3-libdnf5 is present on Fedora DNF5 systems
       tags: [always]
       when:
-        - ansible_distribution == "Fedora"
-        - ansible_pkg_mgr | default('') == "dnf5"
+        - ansible_facts["distribution"] == "Fedora"
+        - ansible_facts["pkg_mgr"] | default('') == "dnf5"
       block:
         - name: Check python3-libdnf5 package status
           ansible.builtin.command: rpm -q python3-libdnf5
@@ -190,8 +195,8 @@
                 target_user
                 if (target_user | default('') | length > 0)
                 else (
-                  (ansible_env.SUDO_USER | default('', true))
-                  if ((ansible_env.SUDO_USER | default('', true)) not in ['', 'root'])
+                  (ansible_facts["env"].SUDO_USER | default('', true))
+                  if ((ansible_facts["env"].SUDO_USER | default('', true)) not in ['', 'root'])
                   else (
                     (ansible_user | default('', true))
                     if ((ansible_user | default('', true)) not in ['', 'root'])
@@ -199,11 +204,21 @@
                   )
                 )
               }}
-            is_wsl: "{{ wsl_interop.stat.exists or ('microsoft' in (ansible_kernel | lower)) }}"
+            is_wsl: "{{ wsl_interop.stat.exists or ('microsoft' in (ansible_facts['kernel'] | lower)) }}"
             has_kvm: "{{ kvm_device.stat.exists | default(false) }}"
-            is_systemd: "{{ ansible_service_mgr == 'systemd' }}"
-            is_vm: "{{ (not (wsl_interop.stat.exists or ('microsoft' in (ansible_kernel | lower)))) and (ansible_virtualization_role | default('') == 'guest') }}"
-            is_baremetal: "{{ (not (wsl_interop.stat.exists or ('microsoft' in (ansible_kernel | lower)))) and (ansible_virtualization_role | default('') != 'guest') }}"
+            is_systemd: "{{ ansible_facts['service_mgr'] == 'systemd' }}"
+            is_vm: "{{ (not (wsl_interop.stat.exists or ('microsoft' in (ansible_facts['kernel'] | lower)))) and (ansible_facts['virtualization_role'] | default('') == 'guest') }}"
+            is_baremetal: "{{ (not (wsl_interop.stat.exists or ('microsoft' in (ansible_facts['kernel'] | lower)))) and (ansible_facts['virtualization_role'] | default('') != 'guest') }}"
+            resolved_node_ip: >-
+              {{
+                target_node_ip
+                if (target_node_ip | default('') | length > 0)
+                else (
+                  ansible_facts['default_ipv4'].address
+                  if (ansible_facts['default_ipv4'] is defined and (ansible_facts['default_ipv4'].address | default('') | length > 0))
+                  else (ansible_facts['all_ipv4_addresses'] | default(['localhost']) | first)
+                )
+              }}
 
   tasks:
     # =========================================================================
@@ -272,8 +287,8 @@
           when:
             - not (is_wsl | bool)
             - manage_selinux | bool
-            - ansible_selinux is defined
-            - ansible_selinux.status | default('disabled') != 'disabled'
+            - ansible_facts["selinux"] is defined
+            - ansible_facts["selinux"].status | default('disabled') != 'disabled'
 
         - name: Ensure required system directories exist
           ansible.builtin.file:
@@ -286,10 +301,17 @@
             - /etc/modules-load.d
             - /etc/sysctl.d
             - /etc/skel
-            - /etc/ssh/sshd_config.d
             - /etc/profile.d
             - /usr/local/bin
             - /etc/systemd/system
+
+        - name: Ensure /etc/ssh/sshd_config.d exists with restrictive permissions
+          ansible.builtin.file:
+            path: /etc/ssh/sshd_config.d
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
 
         - name: Persist container and Kubernetes kernel modules
           ansible.builtin.copy:
@@ -327,7 +349,7 @@
 
         - name: Install latest base developer and system packages
           ansible.builtin.dnf:
-            name: "{{ (code_packages | reject('in', ['firewalld', 'container-selinux']) | list) if ansible_distribution == 'Amazon' else code_packages }}"
+            name: "{{ (code_packages | reject('in', ['firewalld', 'container-selinux']) | list) if ansible_facts['distribution'] == 'Amazon' else code_packages }}"
             state: "{{ dnf_package_state }}"
             update_cache: true
 
@@ -353,9 +375,6 @@
               if grep -qi microsoft /proc/version 2>/dev/null && [[ "$PWD" == /mnt/c/* ]]; then
                   cd ~
               fi
-              {% if custom_rhel_prompt | bool %}
-              PS1='\[\e[1;31m\]\u@\h \[\e[0;97m\]\W \$\[\e[0m\] '
-              {% endif %}
               export KUBECONFIG=~/.kube/config
 
         - name: Deploy portable .bashrc to /etc/skel before user creation
@@ -409,11 +428,6 @@
               fi
               export PATH
               export KUBECONFIG=~/.kube/config
-              {% if custom_rhel_prompt | bool %}
-              if [ -n "${BASH_VERSION:-}" ]; then
-                  PS1='\[\e[1;31m\]\u@\h \[\e[0;97m\]\W \$\[\e[0m\] '
-              fi
-              {% endif %}
 
         - name: Ensure user directories exist
           ansible.builtin.file:
@@ -467,30 +481,75 @@
               ansible.builtin.dnf:
                 name: docker
                 state: "{{ dnf_package_state }}"
-              when: ansible_distribution == "Amazon"
+              when: ansible_facts["distribution"] == "Amazon"
 
             - name: Configure Docker CE repo and engine (RHEL/Rocky/Alma/CentOS/Oracle/Fedora)
-              when: ansible_distribution != "Amazon"
+              when: ansible_facts["distribution"] != "Amazon"
               block:
                 - name: Set Docker repo OS
                   ansible.builtin.set_fact:
-                    docker_repo_os: "{{ 'fedora' if ansible_distribution == 'Fedora' else 'centos' }}"
+                    docker_repo_os: "{{ 'fedora' if ansible_facts['distribution'] == 'Fedora' else 'centos' }}"
+
+                - name: Check if Docker CE repository is published for this distro version
+                  ansible.builtin.uri:
+                    url: "https://download.docker.com/linux/{{ docker_repo_os }}/{{ ansible_facts['distribution_major_version'] }}/{{ ansible_facts['architecture'] }}/stable/repodata/repomd.xml"
+                    method: HEAD
+                    status_code: [200, 404]
+                    timeout: 15
+                  register: docker_ce_repo_check
+                  check_mode: false
+                  failed_when: false
+
+                - name: Record Docker CE repository availability
+                  ansible.builtin.set_fact:
+                    docker_ce_repo_available: "{{ (docker_ce_repo_check.status | default(0)) == 200 }}"
 
                 - name: Add Docker CE Stable repository
                   ansible.builtin.yum_repository:
                     name: docker-ce-stable
                     file: docker-ce
                     description: "Docker CE Stable - $basearch"
-                    baseurl: "https://download.docker.com/linux/{{ docker_repo_os }}/{{ ansible_distribution_major_version }}/$basearch/stable"
+                    baseurl: "https://download.docker.com/linux/{{ docker_repo_os }}/{{ ansible_facts['distribution_major_version'] }}/$basearch/stable"
                     enabled: true
                     gpgcheck: true
                     skip_if_unavailable: true
                     gpgkey: "https://download.docker.com/linux/{{ docker_repo_os }}/gpg"
+                  register: docker_ce_repo_result
+                  when: docker_ce_repo_available | bool
 
                 - name: Install latest Docker CE engine packages
                   ansible.builtin.dnf:
                     name: "{{ docker_engine_packages }}"
                     state: "{{ dnf_package_state }}"
+                  when:
+                    - docker_ce_repo_available | bool
+                    - not (ansible_check_mode and (docker_ce_repo_result.changed | default(false)))
+
+                - name: Skip Docker CE install simulation in check mode before repo is written
+                  ansible.builtin.debug:
+                    msg: "Skipping Docker CE package check because /etc/yum.repos.d/docker-ce.repo is not written during --check mode."
+                  when:
+                    - docker_ce_repo_available | bool
+                    - ansible_check_mode
+                    - docker_ce_repo_result.changed | default(false)
+
+                - name: Inform when Docker CE repo is unavailable for this distro version
+                  ansible.builtin.debug:
+                    msg: >-
+                      Docker CE stable repository is not published for {{ ansible_facts['distribution'] }}
+                      {{ ansible_facts['distribution_major_version'] }} ({{ ansible_facts['architecture'] }})
+                      at https://download.docker.com/linux/{{ docker_repo_os }}/{{ ansible_facts['distribution_major_version'] }}/.
+                      {{ 'Falling back to native moby-engine package.' if ansible_facts['distribution'] == 'Fedora' else 'Skipping Docker CE engine installation.' }}
+                  when: not (docker_ce_repo_available | bool)
+
+                - name: Fallback to native moby-engine on Fedora when Docker CE repo is unavailable
+                  ansible.builtin.dnf:
+                    name:
+                      - moby-engine
+                    state: "{{ dnf_package_state }}"
+                  when:
+                    - not (docker_ce_repo_available | bool)
+                    - ansible_facts["distribution"] == "Fedora"
 
             - name: Ensure /etc/docker exists
               ansible.builtin.file:
@@ -500,18 +559,29 @@
                 group: root
                 mode: "0755"
 
+            - name: Check if docker group exists (check mode)
+              ansible.builtin.command: getent group docker
+              register: docker_group_check
+              check_mode: false
+              changed_when: false
+              failed_when: false
+              when: ansible_check_mode
+
             - name: Add target user to docker group
               ansible.builtin.user:
                 name: "{{ resolved_target_user }}"
                 groups: docker
                 append: true
+              when: not ansible_check_mode or (docker_group_check.rc | default(1)) == 0
 
             - name: Enable and start docker.service
               ansible.builtin.systemd:
                 name: docker.service
                 enabled: true
                 state: started
-              when: is_systemd | bool
+              when:
+                - is_systemd | bool
+                - not ansible_check_mode
 
         - name: Enable firewalld and allow SSH
           when:
@@ -550,7 +620,7 @@
       tags: [kvm]
       when:
         - enable_kvm | bool or enable_cockpit | bool
-        - ansible_distribution != "Amazon"
+        - ansible_facts["distribution"] != "Amazon"
       block:
         - name: Install latest virtualization packages
           ansible.builtin.dnf:
@@ -564,6 +634,16 @@
             state: "{{ dnf_package_state }}"
           when: enable_cockpit | bool
 
+        - name: Check if libvirt and kvm groups exist (check mode)
+          ansible.builtin.command: getent group libvirt kvm
+          register: kvm_groups_check
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          when:
+            - enable_kvm | bool
+            - ansible_check_mode
+
         - name: Add target user to libvirt and kvm groups
           ansible.builtin.user:
             name: "{{ resolved_target_user }}"
@@ -571,7 +651,9 @@
               - libvirt
               - kvm
             append: true
-          when: enable_kvm | bool
+          when:
+            - enable_kvm | bool
+            - not ansible_check_mode or (kvm_groups_check.rc | default(1)) == 0
 
         - name: Enable modular libvirt sockets and virtqemud (with EL8 libvirtd fallback)
           ansible.builtin.systemd:
@@ -624,7 +706,9 @@
                 name: cockpit.socket
                 enabled: true
                 state: started
-              when: is_systemd | bool
+              when:
+                - is_systemd | bool
+                - not ansible_check_mode
 
             - name: Open Cockpit in firewalld
               when:
@@ -660,7 +744,7 @@
           ansible.builtin.set_fact:
             k3s_repo_baseurl: >-
               {{
-                'https://rpm.rancher.io/k3s/stable/common/centos/' ~ (((ansible_distribution == 'Fedora') or ((ansible_distribution_major_version | int) >= 9)) | ternary('9', ansible_distribution_major_version)) ~ '/noarch'
+                'https://rpm.rancher.io/k3s/stable/common/centos/' ~ (((ansible_facts['distribution'] == 'Fedora') or ((ansible_facts['distribution_major_version'] | int) >= 9)) | ternary('9', ansible_facts['distribution_major_version'])) ~ '/noarch'
               }}
 
         - name: Add Rancher K3s Common repository
@@ -674,16 +758,18 @@
             repo_gpgcheck: false
             skip_if_unavailable: true
             gpgkey: "https://rpm.rancher.io/public.key"
-          when: ansible_distribution != "Amazon"
+          register: k3s_repo_result
+          when: ansible_facts["distribution"] != "Amazon"
 
         - name: Install latest k3s-selinux when SELinux is active
           ansible.builtin.dnf:
             name: k3s-selinux
             state: "{{ dnf_package_state }}"
           when:
-            - ansible_distribution != "Amazon"
-            - ansible_selinux is defined
-            - ansible_selinux.status | default('disabled') != 'disabled'
+            - ansible_facts["distribution"] != "Amazon"
+            - ansible_facts["selinux"] is defined
+            - ansible_facts["selinux"].status | default('disabled') != 'disabled'
+            - not (ansible_check_mode and (k3s_repo_result.changed | default(false)))
           failed_when: false
 
         - name: Open K3s ports and trust Pod/Service CIDRs in firewalld
@@ -789,7 +875,7 @@
           ansible.builtin.command: /tmp/install-k3s.sh
           environment:
             INSTALL_K3S_VERSION: "{{ resolved_k3s_version }}"
-            INSTALL_K3S_EXEC: "server --cluster-cidr={{ k3s_pod_cidr }} --service-cidr={{ k3s_service_cidr }} {{ k3s_extra_args }}"
+            INSTALL_K3S_EXEC: "{{ ('server ' ~ (k3s_extra_args | default(''))) | trim }}"
             INSTALL_K3S_SELINUX_WARN: "{{ 'true' if (is_wsl | bool) else 'false' }}"
           when: k3s_needs_install | bool
 
@@ -815,7 +901,9 @@
             enabled: true
             state: started
             daemon_reload: true
-          when: is_systemd | bool
+          when:
+            - is_systemd | bool
+            - not ansible_check_mode or k3s_bin.stat.exists
 
         - name: Wait for K3s kubeconfig and Ready node
           ansible.builtin.wait_for:
@@ -884,15 +972,6 @@
                   metadata:
                     name: headlamp-admin
                     namespace: kube-system
-                  ---
-                  apiVersion: v1
-                  kind: Secret
-                  metadata:
-                    name: headlamp-admin-token
-                    namespace: kube-system
-                    annotations:
-                      kubernetes.io/service-account.name: headlamp-admin
-                  type: kubernetes.io/service-account-token
                   ---
                   apiVersion: rbac.authorization.k8s.io/v1
                   kind: ClusterRoleBinding
@@ -986,6 +1065,11 @@
               register: headlamp_ingress_cleanup
               changed_when: "'deleted' in headlamp_ingress_cleanup.stdout"
 
+            - name: Remove static headlamp-admin-token Secret if present
+              ansible.builtin.command: /usr/local/bin/kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml -n kube-system delete secret headlamp-admin-token --ignore-not-found
+              register: headlamp_secret_cleanup
+              changed_when: "'deleted' in headlamp_secret_cleanup.stdout"
+
             - name: Apply Headlamp manifest
               ansible.builtin.command: /usr/local/bin/kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml apply -f /tmp/headlamp.yaml
               register: headlamp_apply
@@ -1005,7 +1089,7 @@
       block:
         - name: Map CPU architecture for Prometheus
           ansible.builtin.set_fact:
-            prom_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_architecture] | default('amd64') }}"
+            prom_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts['architecture']] | default('amd64') }}"
 
         - name: Resolve latest Prometheus release tag via GitHub redirect
           ansible.builtin.uri:
@@ -1041,6 +1125,14 @@
             create_home: false
             state: present
 
+        - name: Check if prometheus user exists (check mode)
+          ansible.builtin.command: getent passwd prometheus
+          register: prom_user_check
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          when: ansible_check_mode
+
         - name: Ensure Prometheus directories exist
           ansible.builtin.file:
             path: "{{ item }}"
@@ -1051,6 +1143,7 @@
           loop:
             - /etc/prometheus
             - /var/lib/prometheus
+          when: not ansible_check_mode or (prom_user_check.rc | default(1)) == 0
 
         - name: Check installed Prometheus version
           ansible.builtin.command: /usr/local/bin/prometheus --version
@@ -1093,8 +1186,8 @@
               ansible.builtin.command: restorecon -Rv /usr/local/bin/prometheus /usr/local/bin/promtool /etc/prometheus /var/lib/prometheus
               when:
                 - not ansible_check_mode
-                - ansible_selinux is defined
-                - ansible_selinux.status | default('disabled') != 'disabled'
+                - ansible_facts["selinux"] is defined
+                - ansible_facts["selinux"].status | default('disabled') != 'disabled'
               changed_when: false
               failed_when: false
 
@@ -1110,8 +1203,8 @@
         - name: Deploy /etc/prometheus/prometheus.yml
           ansible.builtin.copy:
             dest: /etc/prometheus/prometheus.yml
-            owner: prometheus
-            group: prometheus
+            owner: "{{ 'prometheus' if (not ansible_check_mode or (prom_user_check.rc | default(1)) == 0) else 'root' }}"
+            group: "{{ 'prometheus' if (not ansible_check_mode or (prom_user_check.rc | default(1)) == 0) else 'root' }}"
             mode: "0644"
             content: |
               {{
@@ -1130,11 +1223,11 @@
                       [
                         {
                           'job_name': 'keda-operator',
-                          'static_configs': [{'targets': ['127.0.0.1:' ~ (keda_operator_metrics_nodeport | string)]}],
+                          'static_configs': [{'targets': [resolved_node_ip ~ ':' ~ (keda_operator_metrics_nodeport | string)]}],
                         },
                         {
                           'job_name': 'keda-metrics-apiserver',
-                          'static_configs': [{'targets': ['127.0.0.1:' ~ (keda_apiserver_metrics_nodeport | string)]}],
+                          'static_configs': [{'targets': [resolved_node_ip ~ ':' ~ (keda_apiserver_metrics_nodeport | string)]}],
                         },
                       ]
                       if (enable_plugins | bool and enable_kube | bool)
@@ -1179,7 +1272,9 @@
             enabled: true
             state: started
             daemon_reload: true
-          when: is_systemd | bool
+          when:
+            - is_systemd | bool
+            - not ansible_check_mode
 
         - name: Deploy Grafana to K3s
           when:
@@ -1221,7 +1316,7 @@
                         - name: Prometheus
                           type: prometheus
                           access: proxy
-                          url: http://127.0.0.1:{{ prometheus_port }}
+                          url: http://{{ resolved_node_ip }}:{{ prometheus_port }}
                           isDefault: true
                           editable: true
                   ---
@@ -1341,7 +1436,9 @@
             state: "{{ dnf_package_state }}"
           when:
             - enable_docker | bool
-            - ansible_distribution != "Amazon"
+            - ansible_facts["distribution"] != "Amazon"
+            - docker_ce_repo_available | default(true) | bool
+            - not (ansible_check_mode and (docker_ce_repo_result.changed | default(false)))
 
         - name: Ensure Python >= 3.9 on EL8 for modern SDK wheels
           ansible.builtin.dnf:
@@ -1350,13 +1447,20 @@
               - python39-pip
             state: "{{ dnf_package_state }}"
           when:
-            - ansible_distribution != "Fedora"
-            - (ansible_distribution_major_version | int) == 8
+            - ansible_facts["distribution"] != "Fedora"
+            - (ansible_facts["distribution_major_version"] | int) == 8
           failed_when: false
 
         - name: Set pip executable for target Python version
           ansible.builtin.set_fact:
-            resolved_pip_executable: "{{ 'pip3.9' if (ansible_distribution != 'Fedora' and (ansible_distribution_major_version | int) == 8) else 'pip3' }}"
+            resolved_pip_executable: "{{ 'pip3.9' if (ansible_facts['distribution'] != 'Fedora' and (ansible_facts['distribution_major_version'] | int) == 8) else 'pip3' }}"
+
+        - name: Check if pip executable is available
+          ansible.builtin.shell: "command -v {{ resolved_pip_executable }}"
+          register: pip_bin_check
+          check_mode: false
+          changed_when: false
+          failed_when: false
 
         - name: Install latest Python SDK packages system-wide
           ansible.builtin.pip:
@@ -1365,6 +1469,7 @@
             extra_args: "--break-system-packages"
             state: "{{ pip_package_state }}"
           register: pip_install_result
+          when: (pip_bin_check.rc | default(1)) == 0
           failed_when: false
 
         - name: Fallback system-wide pip install without --break-system-packages
@@ -1372,7 +1477,10 @@
             name: "{{ pip_user_packages | default(pip_packages) }}"
             executable: "{{ resolved_pip_executable }}"
             state: "{{ pip_package_state }}"
-          when: pip_install_result is defined and (pip_install_result.rc | default(1)) != 0
+          when:
+            - (pip_bin_check.rc | default(1)) == 0
+            - pip_install_result is defined
+            - (pip_install_result.stderr | default('') ~ ' ' ~ pip_install_result.msg | default('')) is search('no such option|unrecognized|--break-system-packages')
 
         - name: Deploy KEDA event-driven autoscaler plugin on K3s
           when:

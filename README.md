@@ -41,7 +41,7 @@ ansible-playbook -i localhost, -c local Core/opencloud-rmp-setup.yaml --ask-beco
   ansible-playbook -i localhost, -c local Core/opencloud-rmp-setup.yaml -K --tags observability -e grafana_reset_state=true
   ```
 - **Headlamp**: `http://<host>:4466`
-  Retrieve the Kubernetes-generated `headlamp-admin-token` Secret (or generate a short-lived token with `kubectl -n kube-system create token headlamp-admin`):
+  Generate a short-lived token on demand when signing in (no static token Secret is stored in the cluster):
   ```bash
-  kubectl -n kube-system get secret headlamp-admin-token -o jsonpath='{.data.token}' | base64 -d && echo
+  kubectl create token headlamp-admin -n kube-system
   ```
