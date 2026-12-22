@@ -1,17 +1,17 @@
 ---
 # =============================================================================
-# OpenCloud (RMP) Setup - Single-File Universal RPM Linux Provisioner
+# OpenCloud (RPM) Setup - Single-File Universal RPM Linux Provisioner
 # Works across Bare Metal, VMs (KVM/Cloud/VMware/Hyper-V), and WSL2
 # Supported Distros: RHEL, Rocky, AlmaLinux, CentOS Stream, Fedora, Oracle, Amazon
 #
 # Local usage:
-#   ansible-playbook -i localhost, -c local Core/opencloud-rmp-setup.yaml --ask-become-pass
+#   ansible-playbook -i localhost, -c local Core/opencloud-rpm-setup.yaml --ask-become-pass
 # Remote usage:
-#   ansible-playbook -i hosts.yaml Core/opencloud-rmp-setup.yaml --ask-become-pass
+#   ansible-playbook -i hosts.yaml Core/opencloud-rpm-setup.yaml --ask-become-pass
 # Filter by domain:
-#   ansible-playbook -i localhost, -c local Core/opencloud-rmp-setup.yaml --ask-become-pass --tags kube
+#   ansible-playbook -i localhost, -c local Core/opencloud-rpm-setup.yaml --ask-become-pass --tags kube
 # =============================================================================
-- name: OpenCloud (RMP) Setup
+- name: OpenCloud (RPM) Setup
   hosts: all
   become: true
   gather_facts: true
@@ -37,6 +37,10 @@
 
     # === Code ===
     ssh_key_only: true
+    ssh_password_fallback_cidrs:
+      - "10.0.0.0/8"
+      - "172.16.0.0/12"
+      - "192.168.0.0/16"
     code_packages:
       - acl
       - container-selinux
@@ -156,7 +160,7 @@
       ansible.builtin.assert:
         that:
           - ansible_facts["os_family"] == "RedHat"
-        fail_msg: "OpenCloud (RMP) Setup supports RPM-based Linux distributions only (got {{ ansible_facts['os_family'] }})."
+        fail_msg: "OpenCloud (RPM) Setup supports RPM-based Linux distributions only (got {{ ansible_facts['os_family'] }})."
 
     - name: Ensure python3-libdnf5 is present on Fedora DNF5 systems
       tags: [always]
@@ -347,6 +351,65 @@
           changed_when: false
           failed_when: false
 
+        - name: Configure base OS repositories per RPM Linux flavour
+          block:
+            - name: Enable CRB repository on AlmaLinux, Rocky Linux, and CentOS Stream
+              ansible.builtin.command: "dnf config-manager --set-enabled crb"
+              when:
+                - ansible_facts["distribution"] in ["AlmaLinux", "Rocky", "CentOS"]
+                - not ansible_check_mode
+              register: crb_enable_result
+              changed_when: "'already enabled' not in (crb_enable_result.stdout | default('') | lower)"
+              failed_when: false
+
+            - name: Enable CodeReady Builder repository on RHEL
+              ansible.builtin.command: "subscription-manager repos --enable codeready-builder-for-rhel-{{ ansible_facts['distribution_major_version'] }}-{{ ansible_facts['architecture'] }}-rpms"
+              when:
+                - ansible_facts["distribution"] == "RedHat"
+                - not ansible_check_mode
+              changed_when: true
+              failed_when: false
+
+            - name: Enable CodeReady Builder repository on Oracle Linux
+              ansible.builtin.command: "dnf config-manager --set-enabled ol{{ ansible_facts['distribution_major_version'] }}_codeready_builder"
+              when:
+                - ansible_facts["distribution"] == "OracleLinux"
+                - not ansible_check_mode
+              register: ol_crb_enable_result
+              changed_when: "'already enabled' not in (ol_crb_enable_result.stdout | default('') | lower)"
+              failed_when: false
+
+            - name: Install epel-release on AlmaLinux, Rocky Linux, and CentOS Stream
+              ansible.builtin.dnf:
+                name: epel-release
+                state: present
+              when:
+                - ansible_facts["distribution"] in ["AlmaLinux", "Rocky", "CentOS"]
+              failed_when: false
+
+            - name: Install EPEL repository on RHEL
+              ansible.builtin.dnf:
+                name: "https://dl.fedoraproject.org/pub/epel/epel-release-latest-{{ ansible_facts['distribution_major_version'] }}.noarch.rpm"
+                state: present
+                disable_gpg_check: true
+              when:
+                - ansible_facts["distribution"] == "RedHat"
+              failed_when: false
+
+            - name: Install Oracle EPEL repository on Oracle Linux
+              ansible.builtin.dnf:
+                name: "oracle-epel-release-el{{ ansible_facts['distribution_major_version'] }}"
+                state: present
+              when:
+                - ansible_facts["distribution"] == "OracleLinux"
+              failed_when: false
+
+            - name: Ensure Fedora / Amazon Linux native repos note
+              ansible.builtin.debug:
+                msg: "Using native {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_major_version'] }} repositories."
+              when:
+                - ansible_facts["distribution"] in ["Fedora", "Amazon"]
+
         - name: Install latest base developer and system packages
           ansible.builtin.dnf:
             name: "{{ (code_packages | reject('in', ['firewalld', 'container-selinux']) | list) if ansible_facts['distribution'] == 'Amazon' else code_packages }}"
@@ -441,7 +504,7 @@
             - .kube
             - .ssh
 
-        - name: Configure sshd for port 22 key-only authentication
+        - name: Configure sshd for port 22 key-only authentication (global default)
           ansible.builtin.copy:
             dest: /etc/ssh/sshd_config.d/50-key-only.conf
             owner: root
@@ -452,6 +515,20 @@
               PubkeyAuthentication yes
               PasswordAuthentication no
           when: ssh_key_only | bool
+          notify: Reload sshd
+
+        - name: Allow SSH password authentication as fallback from private CIDRs only
+          ansible.builtin.blockinfile:
+            path: /etc/ssh/sshd_config
+            marker: "# {mark} OPENCLOUD SSH PASSWORD FALLBACK"
+            insertafter: EOF
+            block: |
+              Match Address {{ ssh_password_fallback_cidrs | join(',') }}
+                  PasswordAuthentication yes
+            validate: "/usr/sbin/sshd -t -f %s"
+          when:
+            - ssh_key_only | bool
+            - ssh_password_fallback_cidrs | default([]) | length > 0
           notify: Reload sshd
 
         - name: Enable sshd
@@ -486,9 +563,18 @@
             - name: Configure Docker CE repo and engine (RHEL/Rocky/Alma/CentOS/Oracle/Fedora)
               when: ansible_facts["distribution"] != "Amazon"
               block:
-                - name: Set Docker repo OS
+                - name: Set Docker repo OS per RPM Linux flavour
                   ansible.builtin.set_fact:
-                    docker_repo_os: "{{ 'fedora' if ansible_facts['distribution'] == 'Fedora' else 'centos' }}"
+                    docker_repo_os: >-
+                      {{
+                        'fedora'
+                        if ansible_facts['distribution'] == 'Fedora'
+                        else (
+                          'rhel'
+                          if ansible_facts['distribution'] == 'RedHat'
+                          else 'centos'
+                        )
+                      }}
 
                 - name: Check if Docker CE repository is published for this distro version
                   ansible.builtin.uri:
@@ -559,6 +645,35 @@
                 group: root
                 mode: "0755"
 
+            - name: Check whether iptables is available
+              ansible.builtin.shell: command -v iptables
+              register: iptables_bin_check
+              check_mode: false
+              changed_when: false
+              failed_when: false
+
+            - name: Check whether nft is available
+              ansible.builtin.shell: command -v nft
+              register: nft_bin_check
+              check_mode: false
+              changed_when: false
+              failed_when: false
+
+            - name: Configure Docker daemon to use nftables when iptables is absent
+              ansible.builtin.copy:
+                dest: /etc/docker/daemon.json
+                owner: root
+                group: root
+                mode: "0644"
+                content: |
+                  {
+                    "firewall-backend": "nftables"
+                  }
+              register: docker_daemon_json
+              when:
+                - iptables_bin_check.rc != 0
+                - nft_bin_check.rc == 0
+
             - name: Check if docker group exists (check mode)
               ansible.builtin.command: getent group docker
               register: docker_group_check
@@ -572,16 +687,19 @@
                 name: "{{ resolved_target_user }}"
                 groups: docker
                 append: true
-              when: not ansible_check_mode or (docker_group_check.rc | default(1)) == 0
+              when:
+                - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
+                - not ansible_check_mode or (docker_group_check.rc | default(1)) == 0
 
             - name: Enable and start docker.service
               ansible.builtin.systemd:
                 name: docker.service
                 enabled: true
-                state: started
+                state: "{{ 'restarted' if (docker_daemon_json.changed | default(false)) else 'started' }}"
               when:
                 - is_systemd | bool
                 - not ansible_check_mode
+                - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
 
         - name: Enable firewalld and allow SSH
           when:
@@ -740,12 +858,22 @@
       tags: [kube]
       when: enable_kube | bool
       block:
-        - name: Determine Rancher K3s repo URL
+        - name: Determine Rancher K3s repo URL per RPM Linux flavour
           ansible.builtin.set_fact:
             k3s_repo_baseurl: >-
               {{
-                'https://rpm.rancher.io/k3s/stable/common/centos/' ~ (((ansible_facts['distribution'] == 'Fedora') or ((ansible_facts['distribution_major_version'] | int) >= 9)) | ternary('9', ansible_facts['distribution_major_version'])) ~ '/noarch'
+                'https://rpm.rancher.io/k3s/stable/common/centos/'
+                ~ (
+                  '9'
+                  if (
+                    ansible_facts['distribution'] == 'Fedora'
+                    or (ansible_facts['distribution_major_version'] | int) >= 9
+                  )
+                  else ansible_facts['distribution_major_version']
+                )
+                ~ '/noarch'
               }}
+          when: ansible_facts["distribution"] != "Amazon"
 
         - name: Add Rancher K3s Common repository
           ansible.builtin.yum_repository:
