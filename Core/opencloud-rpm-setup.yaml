@@ -136,6 +136,14 @@
       - websocket-client
 
   handlers:
+    - name: Validate sshd configuration
+      ansible.builtin.command: /usr/sbin/sshd -t
+      listen: Reload sshd
+      changed_when: false
+      when:
+        - is_systemd | bool
+        - not ansible_check_mode
+
     - name: Reload sshd
       ansible.builtin.systemd:
         name: sshd
@@ -309,13 +317,13 @@
             - /usr/local/bin
             - /etc/systemd/system
 
-        - name: Ensure /etc/ssh/sshd_config.d exists with restrictive permissions
+        - name: Ensure /etc/ssh/sshd_config.d exists with standard permissions
           ansible.builtin.file:
             path: /etc/ssh/sshd_config.d
             state: directory
             owner: root
             group: root
-            mode: "0700"
+            mode: "0755"
 
         - name: Persist container and Kubernetes kernel modules
           ansible.builtin.copy:
@@ -468,13 +476,19 @@
           ansible.builtin.set_fact:
             target_user_home: "{{ (ansible_facts.getent_passwd[resolved_target_user][4]) if (ansible_facts.getent_passwd is defined and resolved_target_user in ansible_facts.getent_passwd) else ('/home/' ~ resolved_target_user) }}"
 
-        - name: Deploy portable .bashrc to target user and root
-          ansible.builtin.copy:
-            dest: "{{ item.dest }}"
+        - name: Ensure OpenCloud shell defaults are present in target user and root .bashrc
+          ansible.builtin.blockinfile:
+            path: "{{ item.dest }}"
             owner: "{{ item.owner }}"
             group: "{{ item.owner }}"
             mode: "0644"
-            content: "{{ opencloud_bashrc_content }}"
+            create: true
+            marker: "# {mark} OPENCLOUD SHELL DEFAULTS"
+            block: |
+              if grep -qi microsoft /proc/version 2>/dev/null && [[ "$PWD" == /mnt/c/* ]]; then
+                  cd ~
+              fi
+              export KUBECONFIG=~/.kube/config
           loop:
             - { dest: "{{ target_user_home }}/.bashrc", owner: "{{ resolved_target_user }}" }
             - { dest: "/root/.bashrc", owner: "root" }
@@ -743,7 +757,7 @@
               ansible.builtin.command: firewall-cmd --permanent --add-service=ssh
               when: fw_state.rc == 0
               register: fw_ssh
-              changed_when: "'ALREADY_ENABLED' not in fw_ssh.stderr"
+              changed_when: "'ALREADY_ENABLED' not in (fw_ssh.stderr | default(''))"
 
             - name: Reload firewalld
               ansible.builtin.command: firewall-cmd --reload
@@ -863,7 +877,7 @@
                   ansible.builtin.command: firewall-cmd --permanent --add-service=cockpit
                   when: kvm_fw_state.rc == 0
                   register: fw_cockpit
-                  changed_when: "'ALREADY_ENABLED' not in fw_cockpit.stderr"
+                  changed_when: "'ALREADY_ENABLED' not in (fw_cockpit.stderr | default(''))"
 
                 - name: Reload firewalld
                   ansible.builtin.command: firewall-cmd --reload
@@ -938,14 +952,14 @@
                 - "{{ k3s_service_cidr }}"
               when: kube_fw_state.rc == 0
               register: fw_kube_cidrs
-              changed_when: "'ALREADY_ENABLED' not in fw_kube_cidrs.stderr"
+              changed_when: "'ALREADY_ENABLED' not in (fw_kube_cidrs.stderr | default(''))"
 
             - name: Allow Kubernetes ports in firewalld
               ansible.builtin.command: "firewall-cmd --permanent --add-port={{ item }}"
               loop: "{{ kube_firewall_ports }}"
               when: kube_fw_state.rc == 0
               register: fw_kube_ports
-              changed_when: "'ALREADY_ENABLED' not in fw_kube_ports.stderr"
+              changed_when: "'ALREADY_ENABLED' not in (fw_kube_ports.stderr | default(''))"
 
             - name: Reload firewalld
               ansible.builtin.command: firewall-cmd --reload
@@ -1563,7 +1577,7 @@
               loop: "{{ observability_firewall_ports }}"
               when: obs_fw_state.rc == 0
               register: fw_obs_ports
-              changed_when: "'ALREADY_ENABLED' not in fw_obs_ports.stderr"
+              changed_when: "'ALREADY_ENABLED' not in (fw_obs_ports.stderr | default(''))"
 
             - name: Reload firewalld
               ansible.builtin.command: firewall-cmd --reload
