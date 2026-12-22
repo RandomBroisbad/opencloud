@@ -514,6 +514,7 @@
               Port 22
               PubkeyAuthentication yes
               PasswordAuthentication no
+              KbdInteractiveAuthentication no
           when: ssh_key_only | bool
           notify: Reload sshd
 
@@ -525,6 +526,7 @@
             block: |
               Match Address {{ ssh_password_fallback_cidrs | join(',') }}
                   PasswordAuthentication yes
+                  KbdInteractiveAuthentication yes
             validate: "/usr/sbin/sshd -t -f %s"
           when:
             - ssh_key_only | bool
