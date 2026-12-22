@@ -682,24 +682,41 @@
               failed_when: false
               when: ansible_check_mode
 
-            - name: Add target user to docker group
+            - name: Ensure docker group exists for rootless CLI access (no sudo)
+              ansible.builtin.group:
+                name: docker
+                system: true
+                state: present
+              when:
+                - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
+
+            - name: Add target user to docker group (run docker without sudo)
               ansible.builtin.user:
                 name: "{{ resolved_target_user }}"
                 groups: docker
                 append: true
+              register: docker_group_membership
               when:
                 - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
                 - not ansible_check_mode or (docker_group_check.rc | default(1)) == 0
 
-            - name: Enable and start docker.service
+            - name: Enable and start docker.socket and docker.service
               ansible.builtin.systemd:
-                name: docker.service
+                name: "{{ item }}"
                 enabled: true
-                state: "{{ 'restarted' if (docker_daemon_json.changed | default(false)) else 'started' }}"
+                state: "{{ 'restarted' if (item == 'docker.service' and (docker_daemon_json.changed | default(false))) else 'started' }}"
+              loop:
+                - docker.socket
+                - docker.service
               when:
                 - is_systemd | bool
                 - not ansible_check_mode
                 - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
+
+            - name: Notify user to refresh session for sudoless docker access
+              ansible.builtin.debug:
+                msg: "Added '{{ resolved_target_user }}' to the 'docker' group. Run 'newgrp docker' or log out and back in to run docker without sudo."
+              when: docker_group_membership.changed | default(false)
 
         - name: Enable firewalld and allow SSH
           when:

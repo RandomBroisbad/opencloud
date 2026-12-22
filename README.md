@@ -21,6 +21,8 @@ ansible-playbook -i localhost, -c local Core/opencloud-rpm-setup.yaml --ask-beco
 
 *(On a brand-new WSL2 distro without `systemd` active yet, the first run configures `/etc/wsl.conf`; run `wsl --shutdown` from Windows and re-run the same command once to start systemd services and Kubernetes.)*
 
+*(Docker CLI is configured for non-`sudo` access via the `docker` group—run `newgrp docker` or start a new login session after the first run.)*
+
 Dry-run (`--check --diff`):
 
 ```bash
