@@ -26,6 +26,7 @@
     target_locale: "C.UTF-8"        # e.g. en_US.UTF-8, C.UTF-8
 
     # === Version Strategy (latest at execution time) ===
+    dnf_upgrade_system: true
     dnf_package_state: "latest"
     pip_package_state: "latest"
 
@@ -186,6 +187,14 @@
         - name: Install python3-libdnf5 via dnf5
           ansible.builtin.command: dnf5 install -y python3-libdnf5
           when: libdnf5_check.rc != 0
+
+    - name: Update DNF cache and upgrade all system packages
+      tags: [always]
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+        update_cache: true
+      when: dnf_upgrade_system | bool
 
     - name: Resolve target user and platform facts everywhere
       tags: [always]
@@ -703,6 +712,7 @@
                 name: docker
                 system: true
                 state: present
+              register: docker_group_ensure
               when:
                 - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
 
@@ -720,13 +730,43 @@
               ansible.builtin.systemd:
                 name: "{{ item }}"
                 enabled: true
-                state: "{{ 'restarted' if (item == 'docker.service' and (docker_daemon_json.changed | default(false))) else 'started' }}"
+                daemon_reload: true
+                state: >-
+                  {{
+                    'restarted'
+                    if (
+                      (item == 'docker.socket' and (docker_group_ensure.changed | default(false)))
+                      or (item == 'docker.service' and ((docker_daemon_json.changed | default(false)) or (docker_group_ensure.changed | default(false))))
+                    )
+                    else 'started'
+                  }}
               loop:
                 - docker.socket
                 - docker.service
               when:
                 - is_systemd | bool
                 - not ansible_check_mode
+                - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
+
+            - name: Check Docker socket path
+              ansible.builtin.stat:
+                path: /var/run/docker.sock
+              register: docker_sock_stat
+              when:
+                - is_systemd | bool
+                - not ansible_check_mode
+                - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
+
+            - name: Ensure /var/run/docker.sock is accessible by docker group (non-sudo CLI)
+              ansible.builtin.file:
+                path: /var/run/docker.sock
+                owner: root
+                group: docker
+                mode: "0660"
+              when:
+                - is_systemd | bool
+                - not ansible_check_mode
+                - docker_sock_stat.stat.exists | default(false)
                 - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
 
             - name: Notify user to refresh session for sudoless docker access
