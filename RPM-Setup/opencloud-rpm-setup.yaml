@@ -475,7 +475,6 @@
                   && [ "$(id -u)" -ne 0 ] && command -v newgrp >/dev/null 2>&1; then
                   if id -nG "$USER" 2>/dev/null | grep -qw docker && ! id -nG 2>/dev/null | grep -qw docker; then
                       export OPENCLOUD_DOCKER_GRP_DONE=1
-                      echo "[opencloud] Activating 'docker' group for this shell (primary group is docker until next login)."
                       exec newgrp docker
                   fi
               fi
@@ -526,7 +525,6 @@
                   && [ "$(id -u)" -ne 0 ] && command -v newgrp >/dev/null 2>&1; then
                   if id -nG "$USER" 2>/dev/null | grep -qw docker && ! id -nG 2>/dev/null | grep -qw docker; then
                       export OPENCLOUD_DOCKER_GRP_DONE=1
-                      echo "[opencloud] Activating 'docker' group for this shell (primary group is docker until next login)."
                       exec newgrp docker
                   fi
               fi
