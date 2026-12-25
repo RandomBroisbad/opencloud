@@ -48,3 +48,4 @@ ansible-playbook -i localhost, -c local Core/opencloud-rpm-setup.yaml --ask-beco
   ```bash
   kubectl create token headlamp-admin -n kube-system
   ```
+- **Cockpit**: `https://<host>:9090` — sign in with your non-`root` system user (`root` is disabled via `/etc/cockpit/disallowed-users`; includes `cockpit-machines` for KVM/VM management).
