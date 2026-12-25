@@ -470,9 +470,12 @@
                   cd ~
               fi
               export KUBECONFIG=~/.kube/config
-              if [[ $- == *i* ]] && [ -z "${OPENCLOUD_DOCKER_GRP_DONE:-}" ] && command -v newgrp >/dev/null 2>&1; then
+              if [[ $- == *i* ]] && [ -t 0 ] && [ -t 1 ] && [ "${TERM:-}" != "dumb" ] \
+                  && [ -z "${SSH_ORIGINAL_COMMAND:-}" ] && [ -z "${OPENCLOUD_DOCKER_GRP_DONE:-}" ] \
+                  && [ "$(id -u)" -ne 0 ] && command -v newgrp >/dev/null 2>&1; then
                   if id -nG "$USER" 2>/dev/null | grep -qw docker && ! id -nG 2>/dev/null | grep -qw docker; then
                       export OPENCLOUD_DOCKER_GRP_DONE=1
+                      echo "[opencloud] Activating 'docker' group for this shell (primary group is docker until next login)."
                       exec newgrp docker
                   fi
               fi
@@ -518,9 +521,12 @@
                   cd ~
               fi
               export KUBECONFIG=~/.kube/config
-              if [[ $- == *i* ]] && [ -z "${OPENCLOUD_DOCKER_GRP_DONE:-}" ] && command -v newgrp >/dev/null 2>&1; then
+              if [[ $- == *i* ]] && [ -t 0 ] && [ -t 1 ] && [ "${TERM:-}" != "dumb" ] \
+                  && [ -z "${SSH_ORIGINAL_COMMAND:-}" ] && [ -z "${OPENCLOUD_DOCKER_GRP_DONE:-}" ] \
+                  && [ "$(id -u)" -ne 0 ] && command -v newgrp >/dev/null 2>&1; then
                   if id -nG "$USER" 2>/dev/null | grep -qw docker && ! id -nG 2>/dev/null | grep -qw docker; then
                       export OPENCLOUD_DOCKER_GRP_DONE=1
+                      echo "[opencloud] Activating 'docker' group for this shell (primary group is docker until next login)."
                       exec newgrp docker
                   fi
               fi
@@ -581,6 +587,41 @@
             - ssh_key_only | bool
             - ssh_password_fallback_cidrs | default([]) | length > 0
           notify: Reload sshd
+
+        - name: Verify effective sshd auth policy for private CIDR address
+          ansible.builtin.shell: /usr/sbin/sshd -T -C addr=192.168.1.10 | grep -iE '^(passwordauthentication|kbdinteractiveauthentication) '
+          register: sshd_private_check
+          changed_when: false
+          failed_when: false
+          when:
+            - ssh_key_only | bool
+            - "'192.168.0.0/16' in (ssh_password_fallback_cidrs | default([]))"
+            - not ansible_check_mode
+
+        - name: Verify effective sshd auth policy for public address
+          ansible.builtin.shell: /usr/sbin/sshd -T -C addr=8.8.8.8 | grep -iE '^(passwordauthentication|kbdinteractiveauthentication) '
+          register: sshd_public_check
+          changed_when: false
+          failed_when: false
+          when:
+            - ssh_key_only | bool
+            - not ansible_check_mode
+
+        - name: Assert sshd effective auth policy matches expected private/public rules
+          ansible.builtin.assert:
+            that:
+              - "'passwordauthentication yes' in (sshd_private_check.stdout | default('') | lower)"
+              - "'kbdinteractiveauthentication yes' in (sshd_private_check.stdout | default('') | lower)"
+              - "'passwordauthentication no' in (sshd_public_check.stdout | default('') | lower)"
+              - "'kbdinteractiveauthentication no' in (sshd_public_check.stdout | default('') | lower)"
+            fail_msg: >-
+              Effective sshd auth policy did not match expected rules (an existing Match block or drop-in file may be overriding it).
+              Private (192.168.1.10): {{ sshd_private_check.stdout_lines | default([]) }}.
+              Public (8.8.8.8): {{ sshd_public_check.stdout_lines | default([]) }}.
+          when:
+            - ssh_key_only | bool
+            - "'192.168.0.0/16' in (ssh_password_fallback_cidrs | default([]))"
+            - not ansible_check_mode
 
         - name: Enable sshd
           ansible.builtin.systemd:
