@@ -5,11 +5,11 @@
 # Supported Distros: RHEL, Rocky, AlmaLinux, CentOS Stream, Fedora, Oracle
 #
 # Local usage:
-#   ansible-playbook -i localhost, -c local Core/opencloud-rpm-setup.yaml --ask-become-pass
+#   ansible-playbook -i localhost, -c local RPM-Setup/opencloud-rpm-setup.yaml --ask-become-pass
 # Remote usage:
-#   ansible-playbook -i hosts.yaml Core/opencloud-rpm-setup.yaml --ask-become-pass
+#   ansible-playbook -i hosts.yaml RPM-Setup/opencloud-rpm-setup.yaml --ask-become-pass
 # Filter by domain:
-#   ansible-playbook -i localhost, -c local Core/opencloud-rpm-setup.yaml --ask-become-pass --tags kube
+#   ansible-playbook -i localhost, -c local RPM-Setup/opencloud-rpm-setup.yaml --ask-become-pass --tags kube
 # =============================================================================
 - name: OpenCloud (RPM) Setup
   hosts: all

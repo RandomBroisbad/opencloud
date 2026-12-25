@@ -1,6 +1,6 @@
 # opencloud
 
-OpenCloud for Devs — single-file universal RPM Linux provisioner ([Core/opencloud-rpm-setup.yaml](Core/opencloud-rpm-setup.yaml)) for Bare Metal, VMs, and WSL2.
+OpenCloud for Devs — single-file universal RPM Linux provisioner ([RPM-Setup/opencloud-rpm-setup.yaml](RPM-Setup/opencloud-rpm-setup.yaml)) for Bare Metal, VMs, and WSL2.
 
 ## Bootstrap (HTTPS Clone)
 
@@ -16,7 +16,7 @@ cd opencloud
 Run locally as a single file in one command across Bare Metal, VMs, Cloud VMs, and WSL2:
 
 ```bash
-ansible-playbook -i localhost, -c local Core/opencloud-rpm-setup.yaml --ask-become-pass
+ansible-playbook -i localhost, -c local RPM-Setup/opencloud-rpm-setup.yaml --ask-become-pass
 source ~/.bashrc
 ```
 
@@ -27,13 +27,13 @@ source ~/.bashrc
 Dry-run (`--check --diff`):
 
 ```bash
-ansible-playbook -i localhost, -c local Core/opencloud-rpm-setup.yaml --ask-become-pass --check --diff
+ansible-playbook -i localhost, -c local RPM-Setup/opencloud-rpm-setup.yaml --ask-become-pass --check --diff
 ```
 
 Filter by domain tags (`code`, `kvm`, `kube`, `observability`, `plugins`):
 
 ```bash
-ansible-playbook -i localhost, -c local Core/opencloud-rpm-setup.yaml --ask-become-pass --tags kube
+ansible-playbook -i localhost, -c local RPM-Setup/opencloud-rpm-setup.yaml --ask-become-pass --tags kube
 ```
 
 ## Endpoints & Tokens
@@ -41,7 +41,7 @@ ansible-playbook -i localhost, -c local Core/opencloud-rpm-setup.yaml --ask-beco
 - **Prometheus**: `http://<host>:19090`
 - **Grafana**: `http://<host>:3000` (or NodePort `30534`) — out-of-the-box `admin` / `admin` on first boot (prompts to set a new password on first login). To wipe an existing Grafana PVC back to out-of-the-box defaults:
   ```bash
-  ansible-playbook -i localhost, -c local Core/opencloud-rpm-setup.yaml -K --tags observability -e grafana_reset_state=true
+  ansible-playbook -i localhost, -c local RPM-Setup/opencloud-rpm-setup.yaml -K --tags observability -e grafana_reset_state=true
   ```
 - **Headlamp**: `http://<host>:4466`
   Generate a short-lived token on demand when signing in (no static token Secret is stored in the cluster):
