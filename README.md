@@ -20,7 +20,7 @@ ansible-playbook -i localhost, -c local Core/opencloud-rpm-setup.yaml --ask-beco
 source ~/.bashrc
 ```
 
-*(Running `source ~/.bashrc` immediately loads shell defaults and activates non-`sudo` Docker access via `newgrp docker` in your current session.)*
+*(Running `source ~/.bashrc` activates your current shell session for both Kubernetes and Docker without requiring `sudo`.)*
 
 *(On a brand-new WSL2 distro without `systemd` active yet, the first run configures `/etc/wsl.conf`; run `wsl --shutdown` from Windows and re-run the same command once to start systemd services and Kubernetes.)*
 
