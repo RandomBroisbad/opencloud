@@ -2,7 +2,7 @@
 # =============================================================================
 # OpenCloud (RPM) Setup - Single-File Universal RPM Linux Provisioner
 # Works across Bare Metal, VMs (KVM/Cloud/VMware/Hyper-V), and WSL2
-# Supported Distros: RHEL, Rocky, AlmaLinux, CentOS Stream, Fedora, Oracle
+# Supported Distros: RHEL, Rocky, AlmaLinux, CentOS Stream, Fedora, Oracle (UEK & RHCK)
 #
 # Local usage:
 #   ansible-playbook -i localhost, -c local RPM-Setup/opencloud-rpm-setup.yaml --ask-become-pass
