@@ -2,7 +2,7 @@
 # =============================================================================
 # OpenCloud (RPM) Setup - Single-File Universal RPM Linux Provisioner
 # Works across Bare Metal, VMs (KVM/Cloud/VMware/Hyper-V), and WSL2
-# Supported Distros: RHEL, Rocky, AlmaLinux, CentOS Stream, Fedora, Oracle, Amazon
+# Supported Distros: RHEL, Rocky, AlmaLinux, CentOS Stream, Fedora, Oracle
 #
 # Local usage:
 #   ansible-playbook -i localhost, -c local Core/opencloud-rpm-setup.yaml --ask-become-pass
@@ -18,10 +18,11 @@
 
   vars:
     # === General / Depersonalized Identity ===
-    # Leave target_user empty ("") to auto-detect invoking non-root user (or fallback to "opencloud")
+    # Leave target_user empty ("") to auto-detect invoking non-root $USER (or fallback to "opencloud")
     target_user: ""
     target_shell: "/bin/bash"
-    target_hostname: "opencloud-node"
+    # Leave target_hostname empty ("") to retain the host's existing hostname
+    target_hostname: ""
     target_timezone: "UTC"          # e.g. Asia/Calcutta, America/New_York
     target_locale: "C.UTF-8"        # e.g. en_US.UTF-8, C.UTF-8
 
@@ -219,9 +220,17 @@
                   (ansible_facts["env"].SUDO_USER | default('', true))
                   if ((ansible_facts["env"].SUDO_USER | default('', true)) not in ['', 'root'])
                   else (
-                    (ansible_user | default('', true))
-                    if ((ansible_user | default('', true)) not in ['', 'root'])
-                    else 'opencloud'
+                    (ansible_facts["env"].USER | default('', true))
+                    if ((ansible_facts["env"].USER | default('', true)) not in ['', 'root'])
+                    else (
+                      (lookup('env', 'USER') | default('', true))
+                      if ((lookup('env', 'USER') | default('', true)) not in ['', 'root'])
+                      else (
+                        (ansible_user | default('', true))
+                        if ((ansible_user | default('', true)) not in ['', 'root'])
+                        else 'opencloud'
+                      )
+                    )
                   )
                 )
               }}
@@ -260,9 +269,11 @@
 
               [user]
               default={{ resolved_target_user }}
+              {% if target_hostname | default('') | length > 0 %}
 
               [network]
               hostname={{ target_hostname }}
+              {% endif %}
           when: is_wsl | bool
 
         - name: Set hostname on Bare Metal / VM
@@ -271,6 +282,7 @@
           when:
             - not (is_wsl | bool)
             - is_systemd | bool
+            - target_hostname | default('') | length > 0
 
         - name: Ensure /etc/hosts contains hostname entry on Bare Metal / VM
           ansible.builtin.lineinfile:
@@ -280,7 +292,9 @@
             state: present
             create: true
             mode: "0644"
-          when: not (is_wsl | bool)
+          when:
+            - not (is_wsl | bool)
+            - target_hostname | default('') | length > 0
 
         - name: Set timezone
           ansible.builtin.file:
@@ -421,15 +435,15 @@
                 - ansible_facts["distribution"] == "OracleLinux"
               failed_when: false
 
-            - name: Ensure Fedora / Amazon Linux native repos note
+            - name: Ensure Fedora native repos note
               ansible.builtin.debug:
                 msg: "Using native {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_major_version'] }} repositories."
               when:
-                - ansible_facts["distribution"] in ["Fedora", "Amazon"]
+                - ansible_facts["distribution"] == "Fedora"
 
         - name: Install latest base developer and system packages
           ansible.builtin.dnf:
-            name: "{{ (code_packages | reject('in', ['firewalld', 'container-selinux']) | list) if ansible_facts['distribution'] == 'Amazon' else code_packages }}"
+            name: "{{ code_packages }}"
             state: "{{ dnf_package_state }}"
             update_cache: true
 
@@ -456,6 +470,12 @@
                   cd ~
               fi
               export KUBECONFIG=~/.kube/config
+              if [[ $- == *i* ]] && [ -z "${OPENCLOUD_DOCKER_GRP_DONE:-}" ] && command -v newgrp >/dev/null 2>&1; then
+                  if id -nG "$USER" 2>/dev/null | grep -qw docker && ! id -nG 2>/dev/null | grep -qw docker; then
+                      export OPENCLOUD_DOCKER_GRP_DONE=1
+                      exec newgrp docker
+                  fi
+              fi
 
         - name: Deploy portable .bashrc to /etc/skel before user creation
           ansible.builtin.copy:
@@ -498,6 +518,12 @@
                   cd ~
               fi
               export KUBECONFIG=~/.kube/config
+              if [[ $- == *i* ]] && [ -z "${OPENCLOUD_DOCKER_GRP_DONE:-}" ] && command -v newgrp >/dev/null 2>&1; then
+                  if id -nG "$USER" 2>/dev/null | grep -qw docker && ! id -nG 2>/dev/null | grep -qw docker; then
+                      export OPENCLOUD_DOCKER_GRP_DONE=1
+                      exec newgrp docker
+                  fi
+              fi
           loop:
             - { dest: "{{ target_user_home }}/.bashrc", owner: "{{ resolved_target_user }}" }
             - { dest: "/root/.bashrc", owner: "root" }
@@ -579,14 +605,7 @@
         - name: Configure Docker engine
           when: enable_docker | bool
           block:
-            - name: Install native Docker on Amazon Linux
-              ansible.builtin.dnf:
-                name: docker
-                state: "{{ dnf_package_state }}"
-              when: ansible_facts["distribution"] == "Amazon"
-
             - name: Configure Docker CE repo and engine (RHEL/Rocky/Alma/CentOS/Oracle/Fedora)
-              when: ansible_facts["distribution"] != "Amazon"
               block:
                 - name: Set Docker repo OS per RPM Linux flavour
                   ansible.builtin.set_fact:
@@ -714,7 +733,7 @@
                 state: present
               register: docker_group_ensure
               when:
-                - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
+                - (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
 
             - name: Add target user to docker group (run docker without sudo)
               ansible.builtin.user:
@@ -723,7 +742,7 @@
                 append: true
               register: docker_group_membership
               when:
-                - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
+                - (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
                 - not ansible_check_mode or (docker_group_check.rc | default(1)) == 0
 
             - name: Enable and start docker.socket and docker.service
@@ -746,7 +765,7 @@
               when:
                 - is_systemd | bool
                 - not ansible_check_mode
-                - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
+                - (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
 
             - name: Check Docker socket path
               ansible.builtin.stat:
@@ -755,7 +774,7 @@
               when:
                 - is_systemd | bool
                 - not ansible_check_mode
-                - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
+                - (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
 
             - name: Ensure /var/run/docker.sock is accessible by docker group (non-sudo CLI)
               ansible.builtin.file:
@@ -767,12 +786,33 @@
                 - is_systemd | bool
                 - not ansible_check_mode
                 - docker_sock_stat.stat.exists | default(false)
-                - (ansible_facts["distribution"] == "Amazon") or (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
+                - (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
+
+            - name: Verify non-sudo Docker CLI access works in a fresh login session
+              ansible.builtin.command: "su - {{ resolved_target_user }} -c 'docker info >/dev/null 2>&1'"
+              register: docker_nonsudo_check
+              changed_when: false
+              failed_when: false
+              when:
+                - is_systemd | bool
+                - not ansible_check_mode
+                - docker_sock_stat.stat.exists | default(false)
+                - (docker_ce_repo_available | default(false) | bool) or (ansible_facts["distribution"] == "Fedora")
 
             - name: Notify user to refresh session for sudoless docker access
               ansible.builtin.debug:
-                msg: "Added '{{ resolved_target_user }}' to the 'docker' group. Run 'newgrp docker' or log out and back in to run docker without sudo."
-              when: docker_group_membership.changed | default(false)
+                msg: >-
+                  {{
+                    "User '" ~ resolved_target_user ~ "' can run docker without sudo in a new login session. "
+                    ~ "If your current shell still asks for sudo, run 'source ~/.bashrc' (or 'newgrp docker') or log out and back in."
+                    if ((docker_nonsudo_check.rc | default(1)) == 0)
+                    else (
+                      "Added '" ~ resolved_target_user ~ "' to the 'docker' group. "
+                      ~ "Run 'source ~/.bashrc' (or 'newgrp docker') or log out and back in to run docker without sudo."
+                    )
+                  }}
+              when:
+                - (docker_group_membership.changed | default(false)) or ((docker_nonsudo_check.rc | default(1)) == 0)
 
         - name: Enable firewalld and allow SSH
           when:
@@ -811,7 +851,6 @@
       tags: [kvm]
       when:
         - enable_kvm | bool or enable_cockpit | bool
-        - ansible_facts["distribution"] != "Amazon"
       block:
         - name: Install latest virtualization packages
           ansible.builtin.dnf:
@@ -946,7 +985,6 @@
                 )
                 ~ '/noarch'
               }}
-          when: ansible_facts["distribution"] != "Amazon"
 
         - name: Add Rancher K3s Common repository
           ansible.builtin.yum_repository:
@@ -960,14 +998,12 @@
             skip_if_unavailable: true
             gpgkey: "https://rpm.rancher.io/public.key"
           register: k3s_repo_result
-          when: ansible_facts["distribution"] != "Amazon"
 
         - name: Install latest k3s-selinux when SELinux is active
           ansible.builtin.dnf:
             name: k3s-selinux
             state: "{{ dnf_package_state }}"
           when:
-            - ansible_facts["distribution"] != "Amazon"
             - ansible_facts["selinux"] is defined
             - ansible_facts["selinux"].status | default('disabled') != 'disabled'
             - not (ansible_check_mode and (k3s_repo_result.changed | default(false)))
@@ -1637,7 +1673,6 @@
             state: "{{ dnf_package_state }}"
           when:
             - enable_docker | bool
-            - ansible_facts["distribution"] != "Amazon"
             - docker_ce_repo_available | default(true) | bool
             - not (ansible_check_mode and (docker_ce_repo_result.changed | default(false)))
 
